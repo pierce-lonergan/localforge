@@ -15,7 +15,7 @@ const MAX_NESTING: usize = 32;
 /// Imports of one name in one scope that are followed.
 const MAX_IMPORTS: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Lang {
     Rust,
     Python,
@@ -70,6 +70,13 @@ pub(super) struct Symbol {
     pub default: bool,
     /// A TypeScript signature without a body, which may be one of several overloads.
     bodiless: bool,
+}
+
+impl Symbol {
+    /// All that a call in another file can depend on.
+    pub(super) fn key(&self) -> (String, String, bool, bool) {
+        (self.qualified.clone(), self.kind.to_owned(), self.local, self.default)
+    }
 }
 
 /// What the call site says about its target.

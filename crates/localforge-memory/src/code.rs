@@ -9,8 +9,8 @@ mod resolve;
 
 use crate::store::Store;
 use crate::{MemoryError, Result};
-use extract::{Form, Lang, Parsed};
-use resolve::{Site, Target};
+use extract::{Form, Lang, Parsed, Symbol};
+use resolve::{Site, Target, Targets};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,8 @@ const MAX_TYPESCRIPT: u64 = 256 << 10;
 const SKIP_DIRS: &[&str] = &[".git", ".localforge", "target", "node_modules", "dist", ".venv"];
 /// Calls linked per transaction, so other users of the database get a turn.
 const LINK_BATCH: usize = 5_000;
+/// Definitions kept in memory from one batch to the next, at about 2 KB each.
+const MAX_HELD: usize = 20_000;
 
 /// Change this when the tables or the extractor change. Old indexes are then rebuilt.
 const VERSION: &str = "2";
@@ -385,15 +387,52 @@ impl Store {
     /// Swap in the new contents of one file, in one transaction.
     fn replace_file(&mut self, project: &str, path: &str, hash: &str, parsed: &Parsed) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        forget(&tx, project, path)?;
-        tx.execute(
-            "INSERT INTO code_files (project, path, hash, partial) VALUES (?1, ?2, ?3, ?4)",
+        let file: i64 = tx.query_row(
+            "INSERT INTO code_files (project, path, hash, partial) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (project, path) DO UPDATE SET hash = excluded.hash, partial = excluded.partial RETURNING id",
             params![project, path, hash, parsed.partial],
+            |r| r.get(0),
         )?;
-        let file = tx.last_insert_rowid();
-        let rust = Lang::of(path) == Some(Lang::Rust);
-        let mut rows = HashMap::new();
+        tx.execute("DELETE FROM code_calls WHERE file = ?1", [file])?;
+        let mut old: HashMap<String, Vec<(i64, _)>> = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT name, id, qualified, kind, local, alias IS NOT NULL FROM code_symbols WHERE file = ?1 ORDER BY id",
+            )?;
+            let mut rows = stmt.query([file])?;
+            while let Some(r) = rows.next()? {
+                old.entry(r.get(0)?).or_default().push((r.get(1)?, (r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)));
+            }
+        }
+        let mut new: HashMap<&str, Vec<&Symbol>> = HashMap::new();
         for s in &parsed.symbols {
+            new.entry(&s.name).or_default().push(s);
+        }
+        // Calls in other files only depend on names that came, went or changed their place in
+        // the code. Most edits change none, and linking every call to a common name is slow.
+        let mut rows = HashMap::new();
+        for (name, symbols) in &new {
+            if old.get(*name).is_some_and(|o| o.iter().map(|(_, k)| k.clone()).eq(symbols.iter().map(|s| s.key()))) {
+                rows.extend(symbols.iter().map(|s| s.id).zip(old.remove(*name).unwrap_or_default().iter().map(|(id, _)| *id)));
+            }
+        }
+        let mut changed: HashSet<&str> = new.iter().filter(|(_, s)| !rows.contains_key(&s[0].id)).map(|(n, _)| *n).collect();
+        changed.extend(old.keys().map(String::as_str));
+        if old.values().flatten().any(|(_, k)| k.3) || parsed.symbols.iter().any(|s| s.default && !rows.contains_key(&s.id)) {
+            changed.insert("default");
+        }
+        for name in changed {
+            relink(&tx, project, name)?;
+        }
+        for (id, _) in old.values().flatten() {
+            tx.prepare_cached("DELETE FROM code_symbols WHERE id = ?1")?.execute([id])?;
+        }
+        for s in &parsed.symbols {
+            if let Some(id) = rows.get(&s.id) {
+                tx.prepare_cached("UPDATE code_symbols SET start_line = ?2, end_line = ?3, signature = ?4 WHERE id = ?1")?
+                    .execute(params![id, s.start as i64, s.end as i64, s.signature])?;
+                continue;
+            }
             tx.prepare_cached(
                 "INSERT INTO code_symbols (file, name, qualified, kind, start_line, end_line, signature, local, alias) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -401,6 +440,7 @@ impl Store {
             .execute(params![file, s.name, s.qualified, s.kind, s.start as i64, s.end as i64, s.signature, s.local, s.default.then_some("default")])?;
             rows.insert(s.id, tx.last_insert_rowid());
         }
+        let rust = Lang::of(path) == Some(Lang::Rust);
         for c in &parsed.calls {
             let caller = c.caller.and_then(|id| rows.get(&id));
             let object = c.path.iter().rev().nth(1).filter(|_| c.form == Form::Path && !rust);
@@ -408,13 +448,6 @@ impl Store {
                 "INSERT INTO code_calls (file, caller, form, name, path, object, line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?
             .execute(params![file, caller, c.form as i64, c.path.last(), c.path.join("/"), object, c.line as i64])?;
-        }
-        let mut names: HashSet<&str> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
-        if parsed.symbols.iter().any(|s| s.default) {
-            names.insert("default");
-        }
-        for name in names {
-            relink(&tx, project, name)?;
         }
         Ok(tx.commit()?)
     }
@@ -438,17 +471,22 @@ impl Store {
         }
         // Another process may have changed the definitions since the last batch.
         let version: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        if named.version != version {
-            (named.version, named.targets) = (version, HashMap::new());
+        if named.version != version || named.held > MAX_HELD {
+            (named.version, named.held, named.targets) = (version, 0, HashMap::new());
         }
         for (id, caller, name, site) in &todo {
-            let object = site.as_ref().and_then(Site::object);
-            for name in [Some(name), object].into_iter().flatten() {
-                if !named.targets.contains_key(name) {
-                    named.targets.insert(name.clone(), targets(&tx, project, name)?);
+            let (mut found, mut confidence) = (vec![], 0.0);
+            if let Some(site) = site {
+                let known = named.targets.entry(site.lang).or_default();
+                for name in [Some(name), site.object()].into_iter().flatten() {
+                    if !known.contains_key(name) {
+                        let found = targets(&tx, project, site.lang, name)?;
+                        named.held += found.len();
+                        known.insert(name.clone(), found);
+                    }
                 }
+                (found, confidence) = resolve_in(known, &named.crates, site, name);
             }
-            let (found, confidence) = site.as_ref().map_or((vec![], 0.0), |s| named.resolve(s, name));
             tx.prepare_cached("DELETE FROM code_edges WHERE call = ?1")?.execute([id])?;
             for callee in found {
                 tx.prepare_cached("INSERT INTO code_edges VALUES (?1, ?2, ?3, ?4)")?
@@ -482,43 +520,40 @@ impl Store {
 #[derive(Default)]
 struct Named {
     version: i64,
-    targets: HashMap<String, Vec<Target>>,
+    /// Definitions in `targets`.
+    held: usize,
+    targets: HashMap<Lang, HashMap<String, Targets>>,
     crates: BTreeMap<String, String>,
 }
 
-impl Named {
-    fn resolve(&self, site: &Site, name: &str) -> (Vec<i64>, f64) {
-        let targets = &self.targets[name];
-        // `my_crate::a::b()` in a test or a binary starts at the source folder of that crate.
-        if let (Lang::Rust, Form::Path, Some(src)) = (site.lang, site.form, self.crates.get(&site.path[0])) {
-            let src = src.split('/').filter(|p| !p.is_empty()).map(resolve::same_dash);
-            let path = std::iter::once(String::new()).chain(src).chain(site.path[1..].iter().cloned()).collect();
-            let found = resolve::resolve(&Site { path, scope: vec![], ..*site }, targets);
-            if !found.0.is_empty() {
-                return found;
-            }
+/// `known` has to hold the name and the object of the call.
+fn resolve_in(known: &mut HashMap<String, Targets>, crates: &BTreeMap<String, String>, site: &Site, name: &str) -> (Vec<i64>, f64) {
+    let mut resolve = |site: &Site| known.get_mut(name).map_or((vec![], 0.0), |t| t.resolve(site));
+    // `my_crate::a::b()` in a test or a binary starts at the source folder of that crate.
+    if let (Lang::Rust, Form::Path, Some(src)) = (site.lang, site.form, crates.get(&site.path[0])) {
+        let src = src.split('/').filter(|p| !p.is_empty()).map(resolve::same_dash);
+        let path = std::iter::once(String::new()).chain(src).chain(site.path[1..].iter().cloned()).collect();
+        let found = resolve(&Site { path, scope: vec![], ..*site });
+        if !found.0.is_empty() {
+            return found;
         }
-        if let Some(from) = site.path.strip_suffix(&["default".to_owned(), name.to_owned()]).filter(|_| site.object().is_some()) {
-            // The import chose the name, so ask the module first.
-            let fits = |t: &&Target| t.lang == site.lang && t.is_in(from);
-            let found: Vec<i64> = self.targets["default"].iter().filter(fits).map(|t| t.id).collect();
-            if let [id] = found[..] {
-                return (vec![id], UNIQUE);
-            }
-            let path = [from, &[name.to_owned()]].concat();
-            return resolve::resolve(&Site { path, scope: vec![], ..*site }, targets);
-        }
-        let found = resolve::resolve(site, targets);
-        if let (true, Some(object)) = (found.0.is_empty(), site.object()) {
-            // `session.commit()` on a value from this project. Its type is not known.
-            let path = &site.path[..site.path.len() - 1];
-            let is_value = |t: &Target| t.kind == "const" && t.lang == site.lang && resolve::names(path, &t.path);
-            if self.targets[object].iter().any(is_value) {
-                return resolve::methods(site, targets);
-            }
-        }
-        found
     }
+    let Some(object) = site.object() else { return resolve(site) };
+    let before = &site.path[..site.path.len() - 1];
+    if let Some((_, from)) = before.split_last().filter(|_| object == "default") {
+        // The import chose the name, so ask the module first.
+        if let Some(id) = known.get("default").and_then(|t| t.default_of(from)) {
+            return (vec![id], UNIQUE);
+        }
+        let path = [from, &[name.to_owned()]].concat();
+        return known.get_mut(name).map_or((vec![], 0.0), |t| t.resolve(&Site { path, scope: vec![], ..*site }));
+    }
+    let found = resolve(site);
+    // `session.commit()` on a value from this project. Its type is not known.
+    if found.0.is_empty() && known.get_mut(object).is_some_and(|t| t.has_value(before)) {
+        return known[name].methods();
+    }
+    found
 }
 
 /// Mark calls to `name`, and calls on a value called `name`, so that they are linked again.
@@ -550,7 +585,7 @@ fn forget(tx: &Transaction, project: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn targets(tx: &Transaction, project: &str, name: &str) -> Result<Vec<Target>> {
+fn targets(tx: &Transaction, project: &str, lang: Lang, name: &str) -> Result<Targets> {
     let mut stmt = tx.prepare_cached(
         "SELECT s.id, s.file, f.path, s.kind, s.local, s.qualified FROM code_symbols s \
          JOIN code_files f ON f.id = s.file WHERE f.project = ?1 AND (s.name = ?2 OR s.alias = ?2)",
@@ -558,7 +593,8 @@ fn targets(tx: &Transaction, project: &str, name: &str) -> Result<Vec<Target>> {
     let rows = stmt.query_map([project, name], |r| {
         Ok(Target::new(r.get(0)?, r.get(1)?, &r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, &r.get::<_, String>(5)?))
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().collect())
+    let all = rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten();
+    Ok(Targets::new(all.filter(|t| t.lang == lang).collect()))
 }
 
 fn read_site(r: &Row) -> rusqlite::Result<Option<Site>> {
@@ -1135,6 +1171,39 @@ mod tests {
         assert!(p.index().files == 5 && p.store.code_symbols("p", "good").unwrap().is_empty());
         assert!(p.store.index_workspace("p", &p.dir.path().join("missing")).is_err());
         assert_eq!(p.index().files, 5, "a missing folder must not empty the index");
+    }
+
+    #[test]
+    fn an_edit_links_only_the_calls_it_can_change() {
+        let users: Vec<_> = (0..9).map(|i| (format!("u{i}.py"), "from lib import run\nrun()\n".to_owned())).collect();
+        let mut files: Vec<(&str, &str)> = users.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        files.push(("lib.py", "def run():\n    pass\n"));
+        let mut p = Project::new(&files);
+        p.index();
+        let written = |p: &mut Project, text: &str| {
+            p.write("lib.py", text);
+            let before = p.store.conn.total_changes();
+            p.index();
+            assert_eq!(p.callers("run").len(), 9);
+            p.store.conn.total_changes() - before
+        };
+        assert!(written(&mut p, "# moved\n\ndef run():\n    pass\n") < 9, "the calls stay linked");
+        assert_eq!(p.callers("run")[0], "u0.py:2 - 0.8 lib.py:run");
+        assert_eq!(p.store.code_symbols("p", "run").unwrap()[0].start_line, 3);
+        assert!(written(&mut p, "def other():\n    pass\n\ndef run():\n    pass\n") < 9);
+        assert!(written(&mut p, "class run:\n    pass\n") > 18, "a changed definition");
+        p.write("lib.py", "class A:\n    def run():\n        pass\n");
+        p.index();
+        assert_eq!(p.callers("run")[0], "u0.py:2 - 0.8 lib.py:A.run");
+    }
+
+    #[test]
+    fn many_definitions_of_one_name_are_not_all_compared() {
+        // Comparing each call with each definition would take 400 million steps.
+        let mut p = Project::new(&[("a.rs", &"fn a() { a(); A::a(); x.a(); }\n".repeat(20_000))]);
+        let start = std::time::Instant::now();
+        assert_eq!(p.index().linked, 0);
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
 
     #[test]
