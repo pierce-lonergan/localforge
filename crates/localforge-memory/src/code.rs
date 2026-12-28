@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::SystemTime;
 
 /// Defined in the file that calls it.
 pub const SAME_FILE: f64 = 0.9;
@@ -49,6 +50,8 @@ CREATE TABLE code_files (
   project TEXT NOT NULL,
   path    TEXT NOT NULL,
   hash    TEXT NOT NULL,
+  -- Size and time of the last change when it was read, or NULL if it may have changed since.
+  stamp   TEXT,
   partial INTEGER NOT NULL,
   UNIQUE (project, path)
 );
@@ -175,26 +178,45 @@ impl Store {
     }
 
     fn refresh(&mut self, project: &str, root: &Path) -> Result<IndexReport> {
-        let known: HashMap<String, String> = self
+        let known: HashMap<String, (String, Option<String>)> = self
             .conn
-            .prepare("SELECT path, hash FROM code_files WHERE project = ?1")?
-            .query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .prepare("SELECT path, hash, stamp FROM code_files WHERE project = ?1")?
+            .query_map([project], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
             .collect::<rusqlite::Result<_>>()?;
+        let mut stamps = Vec::new();
         let mut report = IndexReport::default();
         let mut seen = HashSet::new();
         let found = source_files(root)?;
         for (path, full) in found.files {
+            let stamp = stamp(&full);
+            let before = known.get(&path);
+            if stamp.is_some() && before.is_some_and(|(_, s)| *s == stamp) {
+                seen.insert(path);
+                continue;
+            }
             let limit = |l: Lang| if matches!(l, Lang::TypeScript | Lang::Tsx) { MAX_TYPESCRIPT } else { MAX_FILE };
             let Some((lang, text)) = Lang::of(&path).and_then(|l| Some((l, read_source(&full, limit(l))?))) else {
                 report.skipped.push(path);
                 continue;
             };
             let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-            if known.get(&path) != Some(&hash) {
+            if before.is_none_or(|(h, _)| *h != hash) {
                 self.replace_file(project, &path, &hash, &extract::extract(&path, lang, &text))?;
                 report.updated += 1;
             }
+            if stamp.is_some() {
+                stamps.push((path.clone(), stamp, hash));
+            }
             seen.insert(path);
+        }
+        if !stamps.is_empty() {
+            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (path, stamp, hash) in stamps {
+                // Another process may have stored different text in the meantime.
+                tx.prepare_cached("UPDATE code_files SET stamp = ?3 WHERE project = ?1 AND path = ?2 AND hash = ?4")?
+                    .execute(params![project, path, stamp, hash])?;
+            }
+            tx.commit()?;
         }
         for path in known.keys().filter(|p| !seen.contains(*p)) {
             let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -392,7 +414,8 @@ impl Store {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let file: i64 = tx.query_row(
             "INSERT INTO code_files (project, path, hash, partial) VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT (project, path) DO UPDATE SET hash = excluded.hash, partial = excluded.partial RETURNING id",
+             ON CONFLICT (project, path) DO UPDATE SET hash = excluded.hash, stamp = NULL, partial = excluded.partial \
+             RETURNING id",
             params![project, path, hash, parsed.partial],
             |r| r.get(0),
         )?;
@@ -720,6 +743,15 @@ fn source_files(root: &Path) -> Result<Found> {
     }
     found.files.sort();
     Ok(found)
+}
+
+/// Changes whenever the file does. A file that changed in the last two seconds has none,
+/// since the time may be too coarse to show another change right after it.
+fn stamp(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let time = meta.modified().ok()?;
+    let since = time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos();
+    (time.elapsed().ok()?.as_secs() >= 2).then(|| format!("{} {since}", meta.len()))
 }
 
 fn read_source(path: &Path, limit: u64) -> Option<String> {
@@ -1272,6 +1304,31 @@ mod tests {
         // It follows the file, so nothing has to be cleared by hand.
         p.write(".gitignore", "app\n");
         assert_eq!(p.index().removed, 2);
+    }
+
+    #[test]
+    fn unchanged_files_are_not_read_again() {
+        let mut p = Project::new(&[("a.py", "def one():\n    pass\n")]);
+        let set = |p: &Project, seconds: u64| {
+            let f = std::fs::File::options().write(true).open(p.dir.path().join("a.py")).unwrap();
+            f.set_modified(SystemTime::now() - std::time::Duration::from_secs(seconds)).unwrap();
+            f.metadata().unwrap().modified().unwrap()
+        };
+        // A file that is still new could change again without a new time, so read it.
+        p.index();
+        p.write("a.py", "def two():\n    pass\n");
+        assert_eq!(p.index().updated, 1);
+        // Later the time is trusted. Only a change that hides itself is missed.
+        let time = set(&p, 100);
+        assert_eq!(p.index().updated, 0);
+        p.write("a.py", "def six():\n    pass\n");
+        let f = std::fs::File::options().write(true).open(p.dir.path().join("a.py")).unwrap();
+        f.set_modified(time).unwrap();
+        drop(f);
+        assert_eq!(p.index().updated, 0, "same size and time");
+        set(&p, 50);
+        assert_eq!(p.index().updated, 1);
+        assert_eq!(p.store.code_symbols("p", "six").unwrap().len(), 1);
     }
 
     #[test]
