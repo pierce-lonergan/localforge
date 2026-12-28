@@ -296,7 +296,9 @@ impl Tools {
         let (search, replace) = (arg(args, "search")?, arg(args, "replace")?);
         let full = self.resolve(path, true)?;
         if search.trim().is_empty() {
-            ensure!(!full.exists(), "{path} already exists; put the text to replace in 'search'");
+            // A blank file has no text that 'search' could name.
+            let blank = || read_text(&full).is_ok_and(|t| t.trim().is_empty());
+            ensure!(!full.exists() || blank(), "{path} already exists; put the text to replace in 'search'");
             self.allow_edit(path, &full, replace)?;
             if let Some(dir) = full.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -639,6 +641,11 @@ mod tests {
         let new = json!({"path": "src/n.rs", "search": "", "replace": "x"});
         call(&mut t, "edit_file", new.clone()).unwrap();
         assert!(call(&mut t, "edit_file", new).is_err(), "must not overwrite");
+        for blank in ["", "\n"] {
+            std::fs::write(d.path().join("blank.py"), blank).unwrap();
+            call(&mut t, "edit_file", json!({"path": "blank.py", "search": "", "replace": "x"})).unwrap();
+            assert_eq!(std::fs::read_to_string(d.path().join("blank.py")).unwrap(), "x");
+        }
         std::fs::write(d.path().join("w.txt"), "a\r\nb\r\n").unwrap();
         call(&mut t, "edit_file", json!({"path": "w.txt", "search": "a\nb", "replace": "a\nc"})).unwrap();
         assert_eq!(std::fs::read_to_string(d.path().join("w.txt")).unwrap(), "a\r\nc\r\n");
