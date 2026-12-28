@@ -45,7 +45,7 @@ fn server(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>) {
     });
     (url, seen)
 }
-/// A server that answers every request with status 500 and this text.
+/// A server that refuses a request with this text. The agent would try again after a 500.
 fn refuses(text: &str) -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -55,7 +55,7 @@ fn refuses(text: &str) -> String {
         s.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
         let mut b = [0; 65536];
         while s.read(&mut b).is_ok_and(|n| n > 0) {}
-        write!(s, "HTTP/1.1 500 Oops\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}", text.len()).unwrap();
+        write!(s, "HTTP/1.1 400 Oops\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}", text.len()).unwrap();
     });
     url
 }

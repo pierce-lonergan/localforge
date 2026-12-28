@@ -173,6 +173,12 @@ mod tests {
         assert!(server.wait_ready(Duration::from_secs(5), Path::new("none")).is_err());
     }
 
+    /// A bare name would be searched for on PATH instead of using the file that was checked.
+    #[test]
+    fn a_server_given_by_name_becomes_a_full_path() {
+        assert!(find_binary(Some(Path::new("Cargo.toml"))).unwrap().is_absolute());
+    }
+
     #[test]
     #[ignore = "started by the_current_folder_is_not_searched_for_llama_server"]
     fn print_found_server() {

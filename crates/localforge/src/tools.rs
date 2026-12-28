@@ -672,6 +672,13 @@ mod tests {
     }
 
     #[test]
+    fn the_target_of_a_call_never_holds_half_a_secret() {
+        let command = format!("curl {}ghp_{}", "-v ".repeat(35), "a1B2".repeat(9));
+        let shown = target("run_command", &json!({"command": command})).unwrap();
+        assert!(shown.starts_with("curl -v") && !shown.contains("ghp_"), "{shown}");
+    }
+
+    #[test]
     fn long_output_keeps_both_ends() {
         let s = format!("START{}END", "x".repeat(50_000));
         let c = clip(&s, MAX_OUTPUT);
