@@ -287,7 +287,9 @@ fn doctor() -> Result<()> {
         Some(g) => println!("GPU:          {}, {} total, {} free", g.name, gib(g.total), gib(g.free)),
         None => println!("GPU:          no NVIDIA GPU found, models will run on the CPU"),
     }
-    match server::find_binary(None) {
+    // The same choice as `run` makes without --server-bin.
+    let chosen = std::env::var_os("LOCALFORGE_LLAMA_SERVER");
+    match server::find_binary(chosen.as_deref().map(Path::new)) {
         Some(p) => println!("llama-server: {}", p.display()),
         None => println!("llama-server: not found (install llama.cpp or Ollama)"),
     }

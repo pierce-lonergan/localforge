@@ -95,3 +95,13 @@ fn the_model_server_stops_when_localforge_is_killed_or_done() {
     assert!(launches.iter().all(|l| l.starts_with("127.0.0.1 ")), "other machines can reach the server");
     assert_ne!(launches[0], launches[1], "the key has to be new for each launch");
 }
+
+#[test]
+fn doctor_finds_the_server_that_run_would_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("my-server");
+    std::fs::write(&bin, "x").unwrap();
+    let out = localforge(dir.path()).arg("doctor").env("LOCALFORGE_LLAMA_SERVER", &bin).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("my-server"), "{text}");
+}
