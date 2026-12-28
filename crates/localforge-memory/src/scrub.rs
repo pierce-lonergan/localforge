@@ -99,7 +99,7 @@ pub fn scrub(text: &str) -> (String, usize) {
         out = re
             .replace_all(&out, |c: &Captures| {
                 let count = is_count(&c[1]) && c[0][c[1].len()..].bytes().all(|b| b.is_ascii_digit());
-                if count || is_database_key(&c[1]) || c[0].contains(MASK) {
+                if count || is_setting(&c[1]) || c[0].contains(MASK) {
                     return c[0].to_owned();
                 }
                 hits += 1;
@@ -131,16 +131,17 @@ pub fn scrub(text: &str) -> (String, usize) {
     (out, hits)
 }
 
-/// A setting that names a column, not a credential.
-fn is_database_key(name: &str) -> bool {
+/// A setting that names a column, a file or a limit, not a credential.
+fn is_setting(name: &str) -> bool {
+    const ENDS: &[&str] = &["PRIMARY_KEY", "FOREIGN_KEY", "PARTITION_KEY", "SORT_KEY", "SORT_KEYS", "_COLUMN",
+        "_COUNT", "_DIR", "_FILE", "_LENGTH", "_LIMIT", "_PATH", "_PREFIX", "_SIZE"];
     let name = name.trim_end_matches('=');
-    ["PRIMARY_KEY", "FOREIGN_KEY", "PARTITION_KEY", "SORT_KEY"].iter().any(|k| name.ends_with(k))
+    ENDS.iter().any(|k| name.ends_with(k))
 }
 
-/// A setting that holds a number of tokens, such as MAX_TOKENS or TOKEN_LIMIT.
+/// A setting that holds a number of tokens, such as MAX_TOKENS or COST_PER_TOKEN_PER_DAY.
 fn is_count(name: &str) -> bool {
-    name.ends_with("TOKENS=")
-        || name.contains("TOKEN") && ["_LIMIT=", "_COUNT=", "_PER_"].iter().any(|w| name.contains(w))
+    name.contains("TOKENS") || name.contains("TOKEN") && name.contains("_PER_")
 }
 
 /// Code such as `token: OAuth2Token) -> bool`, or the folder in `PWD=/srv/app1`. A password

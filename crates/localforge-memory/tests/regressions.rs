@@ -160,10 +160,12 @@ fn a_note_too_long_to_recall_is_refused() {
 
 #[test]
 fn settings_are_kept_and_secret_names_are_still_covered() {
-    for t in ["MAX_TOKENS=100000 ./serve.sh works", "TOKENIZER_PATH=models/tok.json", "KEYBOARD_LAYOUT=us-intl"] {
+    for t in ["MAX_TOKENS=100000 ./serve.sh works", "TOKENIZER_PATH=models/tok.json", "KEYBOARD_LAYOUT=us-intl",
+        "TOKEN_LIMIT=128000 ./serve.sh works", "TOKENS_PER_BATCH=100000", "SSH_KEY_PATH=/etc/ssh/id_rsa",
+        "CACHE_KEY_PREFIX=sessions", "SORT_KEYS=customer_id", "KEY_COLUMN=customer_id"] {
         assert_eq!(scrub(t).0, t);
     }
-    for name in ["DB_PASSWORD", "PGPASSWORD", "API_KEY_PROD", "SECRET_VALUE", "APIKEY", "GITHUB_TOKEN_RW", "API_KEYS", "KEY2"] {
+    for name in ["DB_PASSWORD", "PGPASSWORD", "API_KEY_PROD", "SECRET_VALUE", "APIKEY", "GITHUB_TOKEN_RW", "API_KEYS", "KEY2", "TOKEN_FILE_KEY"] {
         assert_eq!(scrub(&format!("{name}=abcd1234efgh")).0, format!("{name}=[REDACTED]"));
     }
     assert_eq!(scrub("PASSWORD=12345678").0, "PASSWORD=[REDACTED]");
