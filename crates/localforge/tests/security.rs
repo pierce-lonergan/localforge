@@ -161,3 +161,15 @@ fn nothing_the_model_sends_reaches_the_terminal_raw() {
     assert!(raw.is_empty(), "control characters reached the terminal through: {raw:?}");
     assert!(text(&r.stdout).contains("line one") && text(&r.stdout).contains("\n"));
 }
+
+#[test]
+fn a_small_window_leaves_room_for_the_prompt() {
+    let (d, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ws = d.path().to_str().unwrap();
+    for (ctx, reply) in [("4096", 1024), ("32768", 4096)] {
+        let (url, seen) = server(vec![says("ok")]);
+        let r = localforge(home.path(), &["run", "x", "--url", &url, "--workspace", ws, "--ctx", ctx]);
+        assert!(r.status.success(), "{r:?}");
+        assert_eq!(seen.lock().unwrap()[0]["max_tokens"], reply);
+    }
+}

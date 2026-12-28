@@ -53,8 +53,9 @@ enum Cmd {
         yes: bool,
         #[arg(long, default_value_t = 40)]
         max_steps: usize,
-        #[arg(long, default_value_t = 4096)]
-        max_output: u32,
+        /// Longest reply in tokens [default: 4096, or a quarter of a smaller window]
+        #[arg(long)]
+        max_output: Option<u32>,
         #[arg(long, default_value_t = 0.2)]
         temperature: f32,
     },
@@ -238,6 +239,8 @@ fn start() -> Result<()> {
             let embedder = embedder();
             let mut store = open_store(&root, &embedder)?;
             let (backend, n_ctx) = model.connect()?;
+            // The prompt gets what the reply leaves free.
+            let max_output = max_output.unwrap_or((n_ctx / 4).min(4096) as u32);
             let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
             let out = agent::Agent {
                 client: backend.client(),
