@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 const MAX_STRING: u64 = 16 << 20;
@@ -27,6 +27,8 @@ pub struct Gguf {
     pub block_bytes: Vec<u64>,
     /// Embeddings, output head and norms.
     pub other_bytes: u64,
+    /// The part of it that `-ngl` moves to the GPU: the output head and its norm.
+    pub head_bytes: u64,
 }
 
 impl Gguf {
@@ -86,7 +88,8 @@ impl<R: Read + Seek> Input<R> {
     fn skip(&mut self, n: u64) -> Result<()> {
         let end = self.inner.stream_position()?.checked_add(n).context("length overflow")?;
         ensure!(end <= self.len, "value runs past the end of the file");
-        self.inner.seek(SeekFrom::Start(end))?;
+        // Unlike `seek`, this keeps the read buffer. Vocabularies need it once per token.
+        self.inner.seek_relative(n.try_into()?)?;
         Ok(())
     }
 
@@ -184,7 +187,9 @@ fn parse(inner: impl Read + Seek, len: u64) -> Result<Gguf> {
     infos.sort();
 
     let mut block_bytes = Vec::new();
-    let mut other_bytes = 0;
+    let (mut other_bytes, mut head_bytes) = (0, 0);
+    // Without its own head, a model gets a second copy of the embeddings as its head.
+    let tied = !infos.iter().any(|(_, name)| name == "output.weight");
     for (i, (offset, name)) in infos.iter().enumerate() {
         let end = infos.get(i + 1).map_or(data_len, |next| next.0);
         ensure!(end <= data_len && *offset <= end, "tensor '{name}' lies outside the file");
@@ -201,16 +206,21 @@ fn parse(inner: impl Read + Seek, len: u64) -> Result<Gguf> {
                 }
                 block_bytes[b] += size;
             }
-            None => other_bytes += size,
+            None => {
+                other_bytes += size;
+                if name.starts_with("output") || (tied && name == "token_embd.weight") {
+                    head_bytes += size;
+                }
+            }
         }
     }
-    Ok(Gguf { arch, meta, block_bytes, other_bytes })
+    Ok(Gguf { arch, meta, block_bytes, other_bytes, head_bytes })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::{Cursor, SeekFrom};
 
     fn s(out: &mut Vec<u8>, text: &str) {
         out.extend((text.len() as u64).to_le_bytes());
@@ -278,5 +288,44 @@ pub(crate) mod tests {
                 let _ = read(b);
             }
         }
+    }
+
+    struct Counting(Cursor<Vec<u8>>, std::rc::Rc<std::cell::Cell<u64>>);
+
+    impl Read for Counting {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.set(self.1.get() + n as u64);
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counting {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn a_long_vocabulary_is_read_only_once() {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        s(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        s(&mut b, "toy");
+        s(&mut b, "tokenizer.ggml.tokens");
+        b.extend(9u32.to_le_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend(2000u64.to_le_bytes());
+        for i in 0..2000 {
+            s(&mut b, &format!("token{i}"));
+        }
+        b.resize(b.len().next_multiple_of(32), 0);
+        let len = b.len() as u64;
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        parse(BufReader::with_capacity(1 << 20, Counting(Cursor::new(b), read.clone())), len).unwrap();
+        assert!(read.get() <= 2 * len, "read {} bytes from a {len}-byte file", read.get());
     }
 }

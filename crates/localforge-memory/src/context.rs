@@ -133,6 +133,10 @@ pub struct WorkingContext {
 /// After this many restores of one tool and target, it is never folded again.
 const RESTORE_LIMIT: u32 = 2;
 
+/// Errors up to this size stay in view until space runs out. Longer ones are mostly build
+/// and test logs, which are treated like other output.
+const LONG_ERROR: usize = 1000;
+
 impl WorkingContext {
     pub fn new(prefix_tokens: usize, policy: SweepPolicy) -> Self {
         Self {
@@ -207,9 +211,18 @@ impl WorkingContext {
         }
     }
 
-    /// Last resort before the window overflows: fold all but the latest step.
+    /// Last resort before the window overflows: fold all but the latest step. Call again if
+    /// it still does not fit. Short errors go second, and `None` means nothing is left.
     pub fn emergency_sweep(&mut self) -> Option<SweepReport> {
-        self.sweep(SweepReason::Emergency, 1)
+        self.sweep(SweepReason::Emergency, 1).or_else(|| {
+            let short_errors: Vec<usize> = (0..self.entries.len())
+                .filter(|&i| {
+                    let e = &self.entries[i];
+                    e.msg.is_error && !e.folded && e.tokens >= self.policy.min_fold_tokens && e.step < self.step
+                })
+                .collect();
+            self.fold(SweepReason::Emergency, short_errors)
+        })
     }
 
     /// Record that the model asked for folded text back. Returns true once the source has
@@ -231,7 +244,7 @@ impl WorkingContext {
     fn foldable(&self, e: &Entry, recent: usize) -> bool {
         e.msg.role == Role::Tool
             && !e.folded
-            && !e.msg.is_error
+            && (!e.msg.is_error || e.tokens > LONG_ERROR)
             && e.tokens >= self.policy.min_fold_tokens
             && e.step + recent <= self.step
             && self.restores.get(&key(&e.msg)).is_none_or(|&n| n < RESTORE_LIMIT)
@@ -251,6 +264,10 @@ impl WorkingContext {
         let targets: Vec<usize> = (0..self.entries.len())
             .filter(|&i| self.foldable(&self.entries[i], recent))
             .collect();
+        self.fold(reason, targets)
+    }
+
+    fn fold(&mut self, reason: SweepReason, targets: Vec<usize>) -> Option<SweepReport> {
         let first = *targets.first()?;
         let before = self.tokens();
         let mut folded = Vec::with_capacity(targets.len());
@@ -385,5 +402,30 @@ mod tests {
         ctx.emergency_sweep().unwrap();
         step(&mut ctx, 2, "a", &body(0, 900));
         assert!(ctx.messages().last().unwrap().content.starts_with("000000"));
+    }
+
+    fn failing(steps: i64, tokens: usize) -> WorkingContext {
+        let mut ctx = WorkingContext::new(1000, SweepPolicy::for_window(32_768));
+        for n in 0..steps {
+            ctx.push(Message::new(n * 2, Role::Assistant, "testing"));
+            let mut m = Message::new(n * 2 + 1, Role::Tool, body(n, tokens));
+            m.is_error = true;
+            ctx.push(m);
+            ctx.maybe_sweep();
+            while ctx.tokens() > 28_672 && ctx.emergency_sweep().is_some() {}
+        }
+        ctx
+    }
+
+    /// 28,672 is a 32K window minus the default reply size. The agent stops above it.
+    #[test]
+    fn failed_commands_cannot_fill_the_window() {
+        for tokens in [3400, 900, 400] {
+            let ctx = failing(90, tokens);
+            assert!(ctx.tokens() <= 28_672, "errors of about {tokens} tokens left {}", ctx.tokens());
+            assert!(ctx.messages().last().unwrap().content.starts_with("000089"), "the latest error must stay");
+        }
+        // With room to spare, ordinary errors stay as they are.
+        assert!(failing(12, 400).messages().all(|m| !m.content.starts_with("[FOLDED")));
     }
 }

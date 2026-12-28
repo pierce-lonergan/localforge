@@ -13,6 +13,31 @@ use std::time::{Duration, Instant};
 /// noticed right away, so this only bounds one that hangs.
 const LOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
 
+/// Hidden first argument that makes this program act as a server guard.
+pub const GUARD: &str = "__guard-server";
+
+/// Run the server until it ends or our own input closes. The system closes that pipe
+/// however LocalForge ends, including when it is killed, so no server is left behind.
+pub fn guard(command: &[std::ffi::OsString]) -> Result<()> {
+    let (bin, args) = command.split_first().context("missing server program")?;
+    let mut server = Command::new(bin).args(args).stdin(Stdio::null()).spawn()?;
+    let (tx, closed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        let _ = tx.send(());
+    });
+    loop {
+        if let Some(status) = server.try_wait()? {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        if closed.recv_timeout(Duration::from_millis(200)).is_ok() {
+            let _ = server.kill();
+            let _ = server.wait();
+            return Ok(());
+        }
+    }
+}
+
 pub struct Server {
     child: Child,
     pub client: Client,
@@ -30,14 +55,17 @@ impl Server {
         let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
 
         let out = File::create(log)?;
-        let mut cmd = Command::new(bin);
-        cmd.arg("-m")
+        // A second copy of this program watches the server, see `guard`.
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(GUARD)
+            .arg(bin)
+            .arg("-m")
             .arg(model)
             .args(plan.args())
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
             // Passed by environment so it does not show up in process listings.
             .env("LLAMA_API_KEY", &key)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(out.try_clone()?)
             .stderr(out);
         if let Some(backend) = cuda_backend(bin) {
@@ -80,7 +108,8 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        // Closing the pipe tells the guard to stop the server. Killing the guard would not.
+        drop(self.child.stdin.take());
         let _ = self.child.wait();
     }
 }

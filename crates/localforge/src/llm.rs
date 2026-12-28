@@ -20,6 +20,28 @@ pub struct Stats {
     pub output_tokens: u64,
 }
 
+/// An answer from the server that is not a success.
+#[derive(Debug)]
+pub struct ServerError {
+    pub status: u16,
+    pub body: String,
+}
+
+impl ServerError {
+    /// The prompt was longer than the context window.
+    pub fn is_too_long(&self) -> bool {
+        self.status == 400 && (self.body.contains("exceed_context_size") || self.body.contains("context size"))
+    }
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the model server returned {}: {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for ServerError {}
+
 #[derive(Debug, Clone)]
 pub struct ToolCall {
     pub id: String,
@@ -49,17 +71,21 @@ impl Client {
         } else {
             host.split(':').next().unwrap_or_default()
         };
+        let local = matches!(name, "127.0.0.1" | "localhost" | "::1");
         ensure!(
-            allow_remote || matches!(name, "127.0.0.1" | "localhost" | "::1"),
+            allow_remote || local,
             "{name} is not this machine; pass --allow-remote to send your code there"
         );
-        let http = ureq::Agent::config_builder()
+        let mut http = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_global(Some(Duration::from_secs(900)))
             .http_status_as_error(false)
-            .max_redirects(0)
-            .build()
-            .into();
+            .max_redirects(0);
+        if local {
+            // ureq follows HTTP_PROXY even for loopback, which would send the code away.
+            http = http.proxy(None);
+        }
+        let http = http.build().into();
         Ok(Self { base, key, http })
     }
 
@@ -89,7 +115,7 @@ impl Client {
         let status = res.status();
         let text = res.body_mut().read_to_string()?;
         if !status.is_success() {
-            bail!("the model server returned {status}: {}", text.chars().take(600).collect::<String>());
+            bail!(ServerError { status: status.as_u16(), body: text.chars().take(600).collect() });
         }
         parse_reply(&serde_json::from_str(&text).context("the reply was not JSON")?)
     }
@@ -166,5 +192,32 @@ mod tests {
         assert!(r.calls[1].args.is_err() && r.calls[1].id == "call_1");
         assert_eq!((r.stats.prompt_tokens, r.stats.cached_tokens), (100, 90));
         assert!(parse_reply(&json!({"error": "x"})).is_err());
+    }
+
+    /// The check runs in a child process, because proxies are read from the environment.
+    #[test]
+    fn a_proxy_setting_is_ignored_for_this_machine() {
+        use std::io::{Read, Write};
+        if let Ok(url) = std::env::var("LOCALFORGE_TEST_URL") {
+            assert!(Client::new(&url, None, false).unwrap().healthy(), "the request went to the proxy");
+            return;
+        }
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut s in server.incoming().flatten() {
+                let _ = s.read(&mut [0; 4096]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "llm::tests::a_proxy_setting_is_ignored_for_this_machine"])
+            .env("LOCALFORGE_TEST_URL", &url)
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     }
 }

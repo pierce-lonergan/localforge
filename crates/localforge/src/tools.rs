@@ -4,15 +4,29 @@
 use anyhow::{Context, Result, bail, ensure};
 use localforge_memory::prefix::ToolSpec;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_FILE: u64 = 2 << 20;
 const MAX_OUTPUT: usize = 12_000;
 const MAX_LINES: usize = 300;
+const MAX_FILES: usize = 300;
+const MAX_HITS: usize = 60;
+/// Bytes kept from each end of a command's output.
+const KEEP: usize = 64 << 10;
 const SKIP_DIRS: &[&str] = &[".git", ".localforge", "target", "node_modules", ".venv", "dist"];
+
+/// Send text as UTF-8.
+const PS_BEFORE: &str = "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}";
+/// Pass on the program's own exit code. With `2>&1`, PowerShell 5.1 calls any text on
+/// stderr a failure, even when the program exits with 0.
+const PS_AFTER: &str = "$ok = $?; $c = $LASTEXITCODE; if (-not $ok) { if ($c) { exit $c }; \
+    if ($c -eq 0 -and \"$($Error[0].FullyQualifiedErrorId)\" -like 'NativeCommandError*') { exit 0 }; exit 1 }";
 
 pub type Approver = Box<dyn FnMut(&str) -> bool>;
 
@@ -40,7 +54,11 @@ pub fn specs() -> Vec<ToolSpec> {
             json!({"text": text("Text to find"), "path": text("Relative folder to search")}), &["text"]),
         spec(4, "edit_file", "Replace one block of text in a file. Copy the old text exactly and include enough lines to be unique. To create a file, leave search empty.",
             json!({"path": text("Relative path"), "search": text("Existing text to replace"), "replace": text("New text")}), &["path", "search", "replace"]),
-        spec(5, "run_command", "Run a shell command in the workspace, such as a build or test.",
+        spec(5, "run_command", if cfg!(windows) {
+            "Run a command in the workspace, such as a build or test. The shell is Windows PowerShell 5.1: separate commands with ; because && does not work."
+        } else {
+            "Run a command in the workspace with sh, such as a build or test."
+        },
             json!({"command": text("Command line")}), &["command"]),
         spec(6, "memory_recall", "Search notes saved in earlier sessions.",
             json!({"query": text("What you want to know")}), &["query"]),
@@ -153,8 +171,11 @@ impl Tools {
         let mut out = Vec::new();
         self.walk(&dir, &mut |rel, _| {
             out.push(rel.to_owned());
-            out.len() < 300
+            out.len() <= MAX_FILES
         })?;
+        if out.len() > MAX_FILES {
+            out[MAX_FILES] = format!("[stopped at {MAX_FILES} files; pass a folder in 'path' to see more]");
+        }
         Ok(if out.is_empty() { "[no files]".into() } else { out.join("\n") })
     }
 
@@ -169,7 +190,7 @@ impl Tools {
                     if line.to_lowercase().contains(&needle) {
                         let line: String = line.trim().chars().take(200).collect();
                         hits.push(format!("{rel}:{}: {line}", i + 1));
-                        if hits.len() >= 60 {
+                        if hits.len() > MAX_HITS {
                             return false;
                         }
                     }
@@ -181,6 +202,9 @@ impl Tools {
             scan(&self.relative(&start), &start);
         } else {
             self.walk(&start, &mut scan)?;
+        }
+        if hits.len() > MAX_HITS {
+            hits[MAX_HITS] = format!("[stopped at {MAX_HITS} matches; pass a folder or file in 'path' to see more]");
         }
         Ok(if hits.is_empty() { "[no matches]".into() } else { hits.join("\n") })
     }
@@ -194,11 +218,12 @@ impl Tools {
         let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
-            let kind = e.file_type()?;
+            let Ok(kind) = e.file_type() else { continue };
             let path = e.path();
             if kind.is_dir() {
                 let skip = SKIP_DIRS.iter().any(|d| e.file_name() == *d);
-                if !skip && !self.walk(&path, f)? {
+                // A folder we may not read must not hide the rest.
+                if !skip && !self.walk(&path, f).unwrap_or(true) {
                     return Ok(false);
                 }
             } else if kind.is_file() && !f(&self.relative(&path), &path) {
@@ -237,7 +262,9 @@ impl Tools {
         }
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            // The policy only applies to this process. Without it, `npm` is blocked by default.
+            c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]);
+            c.arg(format!("{PS_BEFORE}\n{command}\n{PS_AFTER}"));
             c
         } else {
             let mut c = Command::new("sh");
@@ -270,13 +297,7 @@ impl Tools {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        // A leftover background process can hold the pipes open, so do not wait forever.
-        let grab = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
-            let bytes = rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
-            String::from_utf8_lossy(&bytes).trim_end().to_owned()
-        };
-        let text = [grab(out), grab(err)].join("\n");
-        let text = clip(text.trim());
+        let text = clip([out.text(), err.text()].join("\n").trim());
         match status {
             Some(s) if s.success() => Ok(format!("[exit 0]\n{text}")),
             Some(s) => bail!("[exit {}]\n{text}", s.code().unwrap_or(-1)),
@@ -285,18 +306,63 @@ impl Tools {
     }
 }
 
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        let _ = tx.send(buf);
-    });
-    rx
+/// The first and last bytes of a stream. The middle is dropped, so memory use is bounded.
+#[derive(Default)]
+struct Ends {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    dropped: usize,
 }
 
+impl Ends {
+    fn push(&mut self, mut bytes: &[u8]) {
+        let n = bytes.len().min(KEEP - self.head.len());
+        self.head.extend(&bytes[..n]);
+        bytes = &bytes[n..];
+        self.tail.extend(bytes);
+        let extra = self.tail.len().saturating_sub(KEEP);
+        self.tail.drain(..extra);
+        self.dropped += extra;
+    }
+}
+
+struct Output {
+    ends: Arc<Mutex<Ends>>,
+    done: Receiver<()>,
+}
+
+impl Output {
+    /// A leftover background process can hold the pipe open, so do not wait for it to
+    /// close. What has arrived by then is the answer.
+    fn text(self) -> String {
+        let _ = self.done.recv_timeout(Duration::from_secs(1));
+        let mut e = self.ends.lock().unwrap_or_else(|p| p.into_inner());
+        let mut all = std::mem::take(&mut e.head);
+        if e.dropped > 0 {
+            all.extend(format!("\n[... {} bytes left out ...]\n", e.dropped).bytes());
+        }
+        all.extend(&e.tail);
+        String::from_utf8_lossy(&all).trim_end().to_owned()
+    }
+}
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> Output {
+    let ends = Arc::new(Mutex::new(Ends::default()));
+    let (tx, done) = std::sync::mpsc::channel();
+    let shared = ends.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        if let Some(mut p) = pipe {
+            while let Ok(n @ 1..) = p.read(&mut buf) {
+                shared.lock().unwrap_or_else(|p| p.into_inner()).push(&buf[..n]);
+            }
+        }
+        let _ = tx.send(());
+    });
+    Output { ends, done }
+}
+
+/// Stop a command and everything it started.
 fn stop_tree(child: &mut std::process::Child) {
     if cfg!(windows) {
         let _ = Command::new("taskkill")
@@ -304,9 +370,30 @@ fn stop_tree(child: &mut std::process::Child) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        let _ = child.kill();
+    } else {
+        kill_tree(child);
+    }
+    let _ = child.wait();
+}
+
+/// The processes stay in our group, so Ctrl-C still reaches them. The shell goes first,
+/// or it would start its next command. Not for Windows, where a parent id can be stale.
+fn kill_tree(child: &mut std::process::Child) {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut sys = System::new();
+    let what = ProcessRefreshKind::nothing().without_tasks();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
+    let mut tree = vec![Pid::from_u32(child.id())];
+    let mut next = 0;
+    while let Some(&parent) = tree.get(next) {
+        tree.extend(sys.processes().values().filter(|p| p.parent() == Some(parent)).map(|p| p.pid()));
+        next += 1;
     }
     let _ = child.kill();
-    let _ = child.wait();
+    for p in tree[1..].iter().filter_map(|id| sys.process(*id)) {
+        p.kill();
+    }
 }
 
 /// Many Windows programs cannot start in a `\\?\C:\...` folder.
@@ -354,7 +441,16 @@ fn changed_lines(old: &str, new: &str) -> String {
 /// several matches.
 fn apply_edit(text: &str, search: &str, replace: &str) -> Result<String> {
     match text.matches(search).count() {
-        1 => return Ok(text.replacen(search, replace, 1)),
+        1 => {
+            let at = text.find(search).unwrap_or_default();
+            let before = &text[text[..at].rfind('\n').map_or(0, |i| i + 1)..at];
+            let partly_indented = !before.is_empty() && before.trim().is_empty();
+            ensure!(
+                !partly_indented || search.contains('\n') || !replace.trim_end().contains('\n'),
+                "start the search text at the beginning of its line, with all of its indentation"
+            );
+            return Ok(text.replacen(search, replace, 1));
+        }
         0 => {}
         n => bail!("the search text matches {n} places; include more lines"),
     }
@@ -372,22 +468,39 @@ fn apply_edit(text: &str, search: &str, replace: &str) -> Result<String> {
         }
         bail!("the search text matches {} places; include more lines", found.len());
     };
-    let indent = |l: &str| l[..l.len() - l.trim_start().len()].to_owned();
-    let pick = |ls: &[&str]| ls.iter().find(|l| !l.trim().is_empty()).map(|l| indent(l));
-    let real = pick(&lines[at..at + want.len()]).unwrap_or_default();
-    let given = pick(&search.split('\n').collect::<Vec<_>>()).unwrap_or_default();
-    let new: Vec<String> = replace
-        .trim_matches('\n')
-        .split('\n')
-        .map(|l| match l.strip_prefix(given.as_str()) {
-            Some(rest) if !l.trim().is_empty() => format!("{real}{rest}"),
-            _ => l.to_owned(),
-        })
-        .collect();
+    let new = if replace.is_empty() {
+        vec![]
+    } else {
+        reindent(&lines[at..at + want.len()], search, replace)
+            .context("the indentation does not match the file; read it again and copy it exactly")?
+    };
     let mut out: Vec<&str> = lines[..at].to_vec();
     out.extend(new.iter().map(String::as_str));
     out.extend(&lines[at + want.len()..]);
     Ok(out.join("\n"))
+}
+
+/// Indent `replace` the way the file does. `search` shows how far off the model was. If
+/// that is not the same for every line, there is no safe answer.
+fn reindent(matched: &[&str], search: &str, replace: &str) -> Option<Vec<String>> {
+    let indent = |l: &str| l[..l.len() - l.trim_start().len()].to_owned();
+    let search: Vec<&str> = search.trim_matches('\n').split('\n').collect();
+    let first = search.iter().position(|l| !l.trim().is_empty())?;
+    let (real, given) = (indent(matched[first]), indent(search[first]));
+    let shift = |l: &str| {
+        if l.trim().is_empty() {
+            return Some(l.to_owned());
+        }
+        match real.strip_suffix(&given) {
+            Some(missing) => Some(format!("{missing}{l}")),
+            None => l.strip_prefix(given.strip_suffix(&real)?).map(str::to_owned),
+        }
+    };
+    let even = search.iter().zip(matched).all(|(s, m)| shift(s).is_some_and(|s| s.trim_end() == m.trim_end()));
+    if !even {
+        return None;
+    }
+    replace.trim_matches('\n').split('\n').map(shift).collect()
 }
 
 #[cfg(test)]
@@ -486,5 +599,105 @@ mod tests {
         let s = format!("START{}END", "x".repeat(50_000));
         let c = clip(&s);
         assert!(c.starts_with("START") && c.ends_with("END") && c.len() < 13_000);
+    }
+
+    #[test]
+    fn loose_edits_shift_every_line_or_refuse() {
+        let src = "class A:\n    def f(self):\n        return 1\n\n    def g(self):\n        return 2\n";
+        let search = "    return 1\n\ndef g(self):\n    return 2";
+        let out = apply_edit(src, search, &search.replace("return ", "return 1")).unwrap();
+        assert_eq!(out, src.replace("return ", "return 1"));
+
+        // Lines that only the replacement has move by the same amount.
+        let src = "class A:\n    def f(self):\n        x = 1\n        return x\n";
+        let out = apply_edit(src, "    x = 1\n    return x", "    return 1\n\ndef g(self):\n    return 2").unwrap();
+        assert_eq!(out, "class A:\n    def f(self):\n        return 1\n\n    def g(self):\n        return 2\n");
+
+        // One line, found part way into its indentation, does not say how to indent the rest.
+        let cut = apply_edit(src, "    return x", "    return 1\n\ndef g(self):\n    return 2");
+        assert!(cut.is_err(), "{cut:?}");
+        assert!(apply_edit(src, "return x", "return 1").is_ok());
+
+        assert!(apply_edit(src, "\treturn x", "x").is_err(), "tabs cannot be matched to spaces");
+        let mixed = apply_edit("    if x:\n        go()\n", "if x:\n\tgo()", "if y:\n\tgo()");
+        assert!(mixed.is_err(), "{mixed:?}");
+
+        assert_eq!(apply_edit("a\n  b\nc\n", "    b", "").unwrap(), "a\nc\n");
+    }
+
+    #[test]
+    fn a_timeout_stops_everything_the_command_started() {
+        let (mut t, d) = tools(true);
+        t.command_timeout = Duration::from_millis(2500);
+        let command = if cfg!(windows) {
+            "Write-Output before; powershell -NoProfile -Command 'Start-Sleep 5; Set-Content late.txt x'; Write-Output x"
+        } else {
+            "echo before; (sleep 5; echo x > late.txt); echo x"
+        };
+        let err = call(&mut t, "run_command", json!({"command": command})).unwrap_err().to_string();
+        assert!(err.contains("before"), "output was lost: {err}");
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!d.path().join("late.txt").exists(), "part of the command kept running");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_commands_report_the_programs_own_result() {
+        let (mut t, _d) = tools(true);
+        let mut run = |c: &str| call(&mut t, "run_command", json!({"command": c})).map_err(|e| e.to_string());
+        let quiet = run("cmd /c 'echo warn 1>&2 & exit 0' 2>&1");
+        assert!(quiet.as_ref().is_ok_and(|o| o.contains("warn")), "{quiet:?}");
+        for c in ["cmd /c exit 7", "cmd /c 'echo warn 1>&2 & exit 7' 2>&1"] {
+            assert!(run(c).unwrap_err().contains("[exit 7]"), "{c}");
+        }
+        assert!(run("Get-Item no-such-file").unwrap_err().contains("[exit 1]"));
+        let text = run("Write-Output ([string][char]0xE9 + [char]0x2713)").unwrap();
+        assert!(text.contains("\u{e9}\u{2713}"), "{text:?}");
+        let spec = specs().into_iter().find(|s| s.name == "run_command").unwrap();
+        assert!(spec.description.contains("PowerShell"), "the model is not told which shell it has");
+    }
+
+    #[test]
+    fn output_is_kept_when_a_background_process_holds_the_pipe() {
+        let (mut t, _d) = tools(true);
+        let command = if cfg!(windows) {
+            "Write-Output important; Start-Process -NoNewWindow powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 12'"
+        } else {
+            "echo important; sleep 12 &"
+        };
+        let out = call(&mut t, "run_command", json!({"command": command})).unwrap();
+        assert!(out.contains("important"), "{out:?}");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_does_not_hide_the_others() {
+        let (t, d) = tools(true);
+        std::fs::create_dir(d.path().join("b")).unwrap();
+        std::fs::write(d.path().join("c.txt"), "x").unwrap();
+        let mut seen = Vec::new();
+        let done = t.walk(t.root(), &mut |rel, _| {
+            seen.push(rel.to_owned());
+            let _ = std::fs::remove_dir(d.path().join("b")); // now reading "b" fails
+            true
+        });
+        assert!(done.unwrap());
+        assert_eq!(seen, ["a.txt", "c.txt"]);
+        assert!(t.walk(&d.path().join("b"), &mut |_, _| true).is_err(), "the named folder must still report");
+    }
+
+    #[test]
+    fn listings_say_when_they_are_incomplete() {
+        let (mut t, d) = tools(true);
+        std::fs::create_dir(d.path().join("docs")).unwrap();
+        for i in 0..299 {
+            std::fs::write(d.path().join(format!("docs/{i:03}.md")), "needle\n").unwrap();
+        }
+        let list = call(&mut t, "list_files", json!({})).unwrap();
+        assert!(list.lines().count() == 300 && !list.contains("[stopped"), "300 of 300 is complete");
+        std::fs::write(d.path().join("z.txt"), "needle\n").unwrap();
+        let list = call(&mut t, "list_files", json!({})).unwrap();
+        assert!(list.lines().last().unwrap().starts_with("[stopped at 300 files"), "{list}");
+        let hits = call(&mut t, "search", json!({"text": "needle"})).unwrap();
+        assert!(hits.lines().last().unwrap().starts_with("[stopped at 60 matches"), "{hits}");
     }
 }

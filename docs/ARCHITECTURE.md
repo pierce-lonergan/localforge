@@ -27,7 +27,7 @@ The prefix is built once per session. Tools are ordered by a fixed id, JSON keys
 
 Messages are only ever added at the end. Notes found in memory go into the user's message, not the system prompt.
 
-Old tool output is counted as dead once it is six steps old. Each step, the dead tokens add to a running cost. When that cost reaches the price of re-reading the text that would follow a sweep, all dead output is folded in one batch. A sweep also happens when the prompt passes 75% of the window or 32K tokens, whichever is smaller. Errors are never folded.
+Old tool output is counted as dead once it is six steps old. Each step, the dead tokens add to a running cost. When that cost reaches the price of re-reading the text that would follow a sweep, all dead output is folded in one batch. A sweep also happens when the prompt passes 75% of the window or 32K tokens, whichever is smaller. Short errors are kept until nothing else is left to fold.
 
 A folded message becomes one line with its turn number. The model can call `restore_turn` to get the text back from the ledger. If it does so twice for the same source, that source is no longer folded.
 

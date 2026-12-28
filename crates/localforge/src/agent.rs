@@ -1,6 +1,6 @@
 //! The agent loop: ask the model, run its tools, remember what happened.
 
-use crate::llm::{Client, Reply, ToolCall};
+use crate::llm::{Client, Reply, ServerError, ToolCall};
 use crate::tools::{self, Tools};
 use anyhow::{Context, Result, bail};
 use localforge_memory::context::{Message, Role, SweepPolicy, WorkingContext};
@@ -105,6 +105,7 @@ impl Agent<'_> {
         let mut scale = 1.0f64;
         let mut last_calls = (String::new(), 0usize);
         let mut cut_off = 0;
+        let mut was_empty = false;
         while totals.steps < self.options.max_steps {
             totals.steps += 1;
             if let Some(s) = ctx.maybe_sweep() {
@@ -117,23 +118,27 @@ impl Agent<'_> {
             }
             let limit = self.options.n_ctx.saturating_sub(self.options.max_output as usize);
             let full = |c: &WorkingContext| (c.tokens() as f64 * scale) as usize > limit;
-            if full(&ctx) {
-                totals.sweeps += ctx.emergency_sweep().is_some() as usize;
-                if full(&ctx) {
+            while full(&ctx) {
+                if ctx.emergency_sweep().is_none() {
                     bail!("the conversation no longer fits in the {}-token window", self.options.n_ctx);
                 }
+                totals.sweeps += 1;
             }
-            let reply = self.client.chat(
-                &self.options.model,
-                &render(&prefix.system, &ctx),
-                &prefix.tools,
-                self.options.max_output,
-                self.options.temperature,
-            )?;
+            let reply = self.ask(&prefix, &mut ctx, &mut totals)?;
             scale = (reply.stats.prompt_tokens as f64 / ctx.tokens().max(1) as f64).clamp(0.5, 3.0);
             totals.prompt_tokens += reply.stats.prompt_tokens;
             totals.cached_tokens += reply.stats.cached_tokens;
             totals.output_tokens += reply.stats.output_tokens;
+            if reply.calls.is_empty() && reply.content.trim().is_empty() && !reply.truncated {
+                // Reasoning models sometimes stop after thinking, without saying anything.
+                if std::mem::replace(&mut was_empty, true) {
+                    bail!("the model gave an empty reply twice in a row");
+                }
+                let nudge = "Your last reply was empty. Call a tool, or say what you did if you are done.";
+                self.add(&mut ctx, Message::new(0, Role::User, nudge))?;
+                continue;
+            }
+            was_empty = false;
             self.add_reply(&mut ctx, &reply)?;
 
             if reply.calls.is_empty() {
@@ -158,7 +163,13 @@ impl Agent<'_> {
                 (signature, 1)
             };
             for call in &reply.calls {
-                let result = if last_calls.1 >= 3 {
+                let result = if reply.truncated {
+                    // The server may close the JSON of a half-written call, so it can look fine.
+                    Err(anyhow::anyhow!(
+                        "not run: your reply was cut off at {} tokens. Use smaller steps, such as several short edits",
+                        self.options.max_output
+                    ))
+                } else if last_calls.1 >= 3 {
                     Err(anyhow::anyhow!("this exact call was already made twice in a row; try something else"))
                 } else {
                     self.execute(call, &mut ctx, &mut seen)
@@ -183,6 +194,32 @@ impl Agent<'_> {
             }
         }
         bail!("stopped after {} steps without finishing", self.options.max_steps)
+    }
+
+    /// Ask the model, and get past the failures that need not end a run.
+    fn ask(&mut self, prefix: &Prefix, ctx: &mut WorkingContext, totals: &mut Totals) -> Result<Reply> {
+        let o = &self.options;
+        let (mut retries, mut temperature) = (0, o.temperature);
+        loop {
+            let messages = render(&prefix.system, ctx);
+            let error = match self.client.chat(&o.model, &messages, &prefix.tools, o.max_output, temperature) {
+                Ok(reply) => return Ok(reply),
+                Err(e) => e,
+            };
+            let Some(e) = error.downcast_ref::<ServerError>() else { return Err(error) };
+            if e.is_too_long() && ctx.emergency_sweep().is_some() {
+                totals.sweeps += 1;
+                (self.log)("the prompt was too long for the server, folded old output".into());
+            } else if e.status >= 500 && retries < 2 {
+                retries += 1;
+                // Usually a tool call the server could not parse. The same settings can give
+                // the same broken call again, so allow more variation.
+                temperature = temperature.max(0.6);
+                (self.log)(format!("server error {}, trying again", e.status));
+            } else {
+                return Err(error);
+            }
+        }
     }
 
     /// Write a message to the ledger first, then show it to the model.
@@ -324,7 +361,8 @@ mod tests {
                 r.read_exact(&mut body).unwrap();
                 log.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
                 let text = reply.to_string();
-                write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}", text.len()).unwrap();
+                let status = reply["status"].as_u64().unwrap_or(200);
+                write!(s, "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}", text.len()).unwrap();
             }
         });
         (Client::new(&url, None, false).unwrap(), seen)
@@ -441,5 +479,47 @@ mod tests {
         let last = reqs[3]["messages"].as_array().unwrap();
         assert!(last[3]["content"].as_str().unwrap().contains("file not found"));
         assert!(last[7]["content"].as_str().unwrap().contains("twice in a row"));
+    }
+
+    #[test]
+    fn a_server_error_does_not_end_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "word ".repeat(2000)).unwrap();
+        let mut store = Store::in_memory(&HashEmbedder::new(256)).unwrap();
+        let failed = |status: u64, kind: &str| json!({"status": status, "error": {"type": kind, "message": "no"}});
+        let read = calls("read_file", json!({"path": "a.txt"}));
+        let list = calls("list_files", json!({}));
+
+        let (out, reqs) = run(vec![list.clone(), failed(500, "server_error"), says("done")], dir.path(), &mut store, 5);
+        assert_eq!((out.unwrap().answer.as_str(), reqs.len()), ("done", 3));
+
+        let full = failed(400, "exceed_context_size_error");
+        let (out, reqs) = run(vec![read, list, full, says("done")], dir.path(), &mut store, 5);
+        assert_eq!(out.unwrap().answer, "done");
+        assert!(reqs[3]["messages"][3]["content"].as_str().unwrap().starts_with("[FOLDED"));
+
+        let (out, reqs) = run(vec![failed(401, "authentication_error"), says("no")], dir.path(), &mut store, 5);
+        assert!(out.is_err() && reqs.len() == 1, "other errors are final");
+        let (out, _) = run(vec![failed(500, "server_error"); 9], dir.path(), &mut store, 5);
+        assert!(out.is_err_and(|e| e.to_string().contains("500")));
+    }
+
+    #[test]
+    fn a_cut_off_call_is_not_run_and_an_empty_reply_is_not_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::in_memory(&HashEmbedder::new(256)).unwrap();
+        let mut cut = calls("edit_file", json!({"path": "new.py", "search": "", "replace": "def f():\n    return (1 +"}));
+        cut["choices"][0]["finish_reason"] = json!("length");
+        let (out, reqs) = run(vec![cut, says("done")], dir.path(), &mut store, 5);
+        assert_eq!(out.unwrap().answer, "done");
+        assert!(!dir.path().join("new.py").exists(), "half a file was written");
+        assert!(reqs[1]["messages"][3]["content"].as_str().unwrap().contains("cut off"));
+
+        let mut empty = says("");
+        empty["choices"][0]["message"]["reasoning_content"] = json!("I should edit the file");
+        let (out, reqs) = run(vec![empty.clone(), says("done")], dir.path(), &mut store, 5);
+        assert_eq!((out.unwrap().answer.as_str(), reqs.len()), ("done", 2));
+        let (out, _) = run(vec![empty.clone(), empty], dir.path(), &mut store, 5);
+        assert!(out.is_err(), "two empty replies in a row are a failure");
     }
 }

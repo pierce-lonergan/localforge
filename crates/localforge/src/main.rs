@@ -87,9 +87,6 @@ enum MemoryCmd {
         content: String,
         #[arg(long, value_enum, default_value = "fact")]
         kind: Kind,
-        /// Make it visible to every project on this machine's database
-        #[arg(long)]
-        global: bool,
     },
     /// Search notes the way the agent does
     Recall { query: String },
@@ -153,7 +150,7 @@ impl ModelArgs {
             .context("llama-server not found; install llama.cpp or pass --server-bin")?;
         eprintln!(
             "starting llama-server: {}/{} layers on GPU, context {}",
-            plan.gpu_layers.min(plan.layers), plan.layers, plan.ctx
+            plan.gpu_layers.saturating_sub(1), plan.layers, plan.ctx
         );
         let log = std::env::temp_dir().join(format!("localforge-server-{}.log", std::process::id()));
         Ok((Backend::Own(Server::start(&bin, model, &plan, &log)?), plan.ctx as usize))
@@ -180,6 +177,10 @@ fn project_name(root: &Path) -> String {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == server::GUARD) {
+        return server::guard(&args[1..]);
+    }
     match Cli::parse().command {
         Cmd::Doctor => doctor(),
         Cmd::Models => {
@@ -263,7 +264,7 @@ fn show_plan(path: Option<&Path>, ctx: u64) -> Result<()> {
     let free = plan::gpu().map_or(0, |g| g.free);
     let p = Plan::new(&shape, free, ctx);
     println!("free VRAM:       {}", gib(free));
-    println!("layers on GPU:   {} of {}", p.gpu_layers.min(p.layers), p.layers);
+    println!("layers on GPU:   {} of {}", p.gpu_layers.saturating_sub(1), p.layers);
     println!("VRAM needed:     {}", gib(p.vram));
     println!("weights on CPU:  {}", gib(p.cpu_weights));
     println!("KV cache:        {} for {} tokens", gib(p.kv), p.ctx);
@@ -277,7 +278,7 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
     let mut store = open_store(&root, &embedder)?;
     let project = project_name(&root);
     match command {
-        MemoryCmd::Add { content, kind, global } => {
+        MemoryCmd::Add { content, kind } => {
             let kind = match kind {
                 Kind::Fact => AtomKind::Fact,
                 Kind::Process => AtomKind::Process,
@@ -285,7 +286,7 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
                 Kind::Trap => AtomKind::Trap,
             };
             let draft = AtomDraft {
-                scope: if global { Scope::Global } else { Scope::Project(project) },
+                scope: Scope::Project(project),
                 kind,
                 content,
                 trust: Trust::UserAuthored,

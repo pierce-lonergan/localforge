@@ -41,6 +41,8 @@ pub const KNOWN: &[Known] = &[
 pub struct Shape {
     pub block_bytes: Vec<u64>,
     pub other_bytes: u64,
+    /// Output head and its norm, which go to the GPU before any layer.
+    pub head_bytes: u64,
     /// KV cache bytes per token for each layer, at q8_0.
     pub kv_per_token: Vec<f64>,
     /// `(window, n)`: every n-th layer sees everything, the others only `window` tokens.
@@ -67,6 +69,7 @@ impl Shape {
         Ok(Self {
             block_bytes: g.block_bytes.clone(),
             other_bytes: g.other_bytes,
+            head_bytes: g.head_bytes,
             kv_per_token: (0..g.block_bytes.len())
                 .map(|i| kv.get(i).map_or(0.0, |h| (h * (k + v)) as f64 * Q8_BYTES))
                 .collect(),
@@ -85,6 +88,7 @@ impl Shape {
         Self {
             block_bytes: vec![(file - other) / layers as u64; layers],
             other_bytes: other,
+            head_bytes: other,
             kv_per_token: vec![2.0 * 256.0 * Q8_BYTES; layers],
             sliding: Some((2048, 4)),
             needs_checkpoints: true,
@@ -119,28 +123,25 @@ impl Plan {
         let layers = shape.block_bytes.len();
         let budget = free_vram.saturating_sub(COMPUTE + HEADROOM);
         let cost = |i: usize| shape.block_bytes[i] + shape.kv_bytes(i, ctx);
-        // llama.cpp moves the last layers to the GPU first.
+        // llama.cpp counts the output head as the last layer, so `-ngl N` is the head and
+        // the last N-1 layers.
         let (mut used, mut on_gpu) = (0u64, 0usize);
-        for i in (0..layers).rev() {
-            if used + cost(i) > budget {
-                break;
+        if shape.head_bytes <= budget {
+            used = shape.head_bytes;
+            on_gpu = 1;
+            while on_gpu <= layers && used + cost(layers - on_gpu) <= budget {
+                used += cost(layers - on_gpu);
+                on_gpu += 1;
             }
-            used += cost(i);
-            on_gpu += 1;
         }
-        let total: u64 = shape.block_bytes.iter().sum::<u64>() + shape.other_bytes;
-        let mut on_gpu_weights: u64 = shape.block_bytes[layers - on_gpu..].iter().sum();
-        if on_gpu == layers && used + shape.other_bytes <= budget {
-            on_gpu += 1;
-            used += shape.other_bytes;
-            on_gpu_weights += shape.other_bytes;
-        }
+        let blocks_on_cpu: u64 = shape.block_bytes[..layers - on_gpu.saturating_sub(1)].iter().sum();
         Self {
             ctx,
             layers,
             gpu_layers: on_gpu,
             vram: if on_gpu > 0 { used + COMPUTE } else { 0 },
-            cpu_weights: total - on_gpu_weights,
+            // The input embeddings stay in RAM whatever `-ngl` says.
+            cpu_weights: blocks_on_cpu + shape.other_bytes,
             kv: (0..layers).map(|i| shape.kv_bytes(i, ctx)).sum(),
             needs_checkpoints: shape.needs_checkpoints,
         }
@@ -217,7 +218,7 @@ mod tests {
         assert!((20..45).contains(&small.gpu_layers), "{small:?}");
         assert!(small.vram <= 10 * GIB && small.cpu_weights > 4 * GIB);
         let big = Plan::new(&s, 23 * GIB, 32_768);
-        assert_eq!((big.gpu_layers, big.cpu_weights), (53, 0));
+        assert_eq!((big.gpu_layers, big.cpu_weights), (53, s.other_bytes));
         let none = Plan::new(&s, 0, 32_768);
         assert_eq!((none.gpu_layers, none.vram), (0, 0));
     }
@@ -244,5 +245,24 @@ mod tests {
         let g = parse_gpus("NVIDIA GeForce RTX 5070, 12227, 10340\nN/A\n");
         assert_eq!(g.len(), 1);
         assert_eq!((g[0].name.as_str(), g[0].free), ("NVIDIA GeForce RTX 5070", 10340 * MIB));
+    }
+
+    /// llama.cpp counts the output head as the last layer, so `-ngl N` means the head plus
+    /// the last N-1 layers (`i_gpu_start` and `dev_output` in llama-model.cpp).
+    #[test]
+    fn no_split_uses_more_memory_than_there_is() {
+        let s = Shape::muse_glimmer();
+        let n = s.block_bytes.len();
+        for tenth in 0..240 {
+            let free = tenth * GIB / 10;
+            let p = Plan::new(&s, free, 32_768);
+            if p.gpu_layers == 0 {
+                continue;
+            }
+            let layers = (n + 1 - p.gpu_layers..n).map(|i| s.block_bytes[i] + s.kv_bytes(i, p.ctx));
+            let real = COMPUTE + s.other_bytes + layers.sum::<u64>();
+            assert!(real <= p.vram, "-ngl {}: plans {}, uses {}", p.gpu_layers, gib(p.vram), gib(real));
+            assert!(real + HEADROOM <= free, "-ngl {} with {} free uses {}", p.gpu_layers, gib(free), gib(real));
+        }
     }
 }
