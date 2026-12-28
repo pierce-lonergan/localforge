@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 fn localforge(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_localforge"));
-    c.env("LOCALFORGE_HOME", home).stdin(Stdio::null());
+    c.envs(["LOCALAPPDATA", "XDG_DATA_HOME"].map(|k| (k, home))).stdin(Stdio::null());
     c
 }
 
@@ -68,6 +68,7 @@ fn the_model_server_stops_when_localforge_is_killed_or_done() {
             run.kill().unwrap();
         }
         run.wait().unwrap();
+        assert!(dir.path().join("localforge/projects").is_dir(), "the notes went to the user's own data folder");
         let ended = Instant::now();
         while up() {
             assert!(ended.elapsed() < Duration::from_secs(10), "the server is still running (kill: {kill})");
