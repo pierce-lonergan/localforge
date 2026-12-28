@@ -153,7 +153,10 @@ impl Agent<'_> {
                 totals.sweeps += 1;
             }
             let reply = self.ask(&prefix, &mut ctx, &mut totals)?;
-            scale = (reply.stats.prompt_tokens as f64 / ctx.tokens().max(1) as f64).clamp(0.5, 3.0);
+            // Some servers report no counts. Zero would halve the estimate.
+            if reply.stats.prompt_tokens > 0 {
+                scale = (reply.stats.prompt_tokens as f64 / ctx.tokens().max(1) as f64).clamp(0.5, 3.0);
+            }
             totals.prompt_tokens += reply.stats.prompt_tokens;
             totals.cached_tokens += reply.stats.cached_tokens;
             totals.output_tokens += reply.stats.output_tokens;
@@ -711,6 +714,15 @@ mod long_session_tests {
 
     fn read(i: usize) -> Call {
         Some(("read_file", json!({"path": format!("m{i}.rs")})))
+    }
+
+    #[test]
+    fn a_server_that_reports_no_token_counts_does_not_overflow() {
+        let (dir, mut store) = setup(36, 4500);
+        let (out, sent) = scripted(dir.path(), &mut store, 16_384, 0.0, |n, _| if n < 36 { read(n) } else { None });
+        out.unwrap();
+        let largest = sent.iter().map(|m| estimate_tokens(&json!(m).to_string())).max().unwrap();
+        assert!(largest < 16_384 - 4096, "{largest}");
     }
 
     #[test]
