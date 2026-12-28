@@ -139,6 +139,11 @@ pub(super) fn resolve(site: &Site, named: &[Target]) -> (Vec<i64>, f64) {
             if own.0.is_empty() { methods() } else { own }
         }
         Form::Method => methods(),
+        Form::Super => {
+            let same = |t: &&Target| t.file == site.file && t.path.iter().rev().nth(1) == site.path.first();
+            link(known().filter(|t| t.kind == "method").filter(|t| !same(t)).collect(), NAME_ONLY)
+        }
+        Form::Builtin => (vec![], 0.0),
         Form::Macro => nearest(site, known().filter(|t| t.kind == "macro").collect()),
         Form::Bare => {
             let free: Vec<&Target> = known().filter(|t| t.is_free()).collect();

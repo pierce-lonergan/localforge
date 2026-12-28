@@ -565,6 +565,8 @@ fn read_site(r: &Row) -> rusqlite::Result<Option<Site>> {
         f if f == Form::Path as i64 => Form::Path,
         f if f == Form::Own as i64 => Form::Own,
         f if f == Form::Method as i64 => Form::Method,
+        f if f == Form::Super as i64 => Form::Super,
+        f if f == Form::Builtin as i64 => Form::Builtin,
         _ => Form::Macro,
     };
     let (path, scope) = (r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?.unwrap_or_default());
@@ -1046,6 +1048,21 @@ mod tests {
         assert_eq!(p.callers("port"), ["a.rs:2 a 0.9 a.rs:port", "a.rs:3 b 0.9 a.rs:port"]);
         assert_eq!(p.callers("items"), ["a.rs:5 c 0.9 a.rs:items"]);
         assert_eq!(p.callers("url"), ["b.ts:2 go 0.9 b.ts:url"]);
+    }
+
+    #[test]
+    fn super_and_builtins_do_not_lead_back_to_the_project() {
+        let mut p = Project::new(&[
+            ("a.py", "class A(Base):\n    def save(self):\n        super().save()\n        super().load()\n\ndef open(p):\n    pass\n\nopen(1)\n"),
+            ("b.py", "class Base:\n    def load(self):\n        pass\n\ndef f():\n    open('x')\n"),
+            ("c.py", "from a import *\nopen('x')\n"),
+            ("d.js", "class P extends Q { draw() { super.draw(); } }\n"),
+        ]);
+        p.index();
+        assert!(p.callers("save").is_empty() && p.callers("draw").is_empty());
+        assert_eq!(p.callers("load"), ["a.py:4 A.save 0.5 b.py:Base.load"]);
+        assert_eq!(p.callers("open"), ["a.py:9 - 0.9 a.py:open", "c.py:2 - 0.5 a.py:open"]);
+        assert_eq!(p.store.code_unlinked("p", "open").unwrap(), 1);
     }
 
     #[test]

@@ -83,6 +83,10 @@ pub(super) enum Form {
     /// `value.name()`, where the type of the value is not known.
     Method,
     Macro,
+    /// `super().name()`. The path is the class that makes the call, then the name.
+    Super,
+    /// A Python name that the file neither defines nor imports, such as `open`.
+    Builtin,
 }
 
 #[derive(Debug)]
@@ -121,6 +125,7 @@ pub(super) fn extract(path: &str, lang: Lang, src: &str) -> Parsed {
         constants: HashSet::new(),
         loops: HashMap::new(),
         defaults: HashSet::new(),
+        import_all: false,
         out: Parsed { partial: tree.root_node().has_error(), ..Parsed::default() },
     };
     walk.dir.reverse();
@@ -184,6 +189,8 @@ struct Walk<'s> {
     loops: HashMap<usize, Vec<String>>,
     /// Names that a JavaScript file exports as its default.
     defaults: HashSet<String>,
+    /// `from a import *` can bring in any name.
+    import_all: bool,
     out: Parsed,
 }
 
@@ -370,6 +377,7 @@ impl<'s> Walk<'s> {
     fn finish(mut self) -> Parsed {
         let top: HashSet<&str> =
             self.out.symbols.iter().filter(|s| s.name == s.qualified).map(|s| s.name.as_str()).collect();
+        let defined: HashSet<&str> = self.out.symbols.iter().map(|s| s.name.as_str()).collect();
         let mut calls = std::mem::take(&mut self.out.calls);
         let mut more = Vec::new();
         for c in &mut calls {
@@ -385,6 +393,10 @@ impl<'s> Walk<'s> {
                 // One call can only be listed once for each path it may take.
                 more.extend(paths.map(|path| Call { path, ..*c }));
                 c.path = first.unwrap_or_default();
+            } else if c.form == Form::Bare && self.lang == Lang::Python {
+                if !self.import_all && !defined.contains(root.as_str()) {
+                    c.form = Form::Builtin;
+                }
             } else if c.form == Form::Path
                 && self.lang != Lang::Rust
                 && !root.starts_with(char::is_uppercase)
@@ -686,6 +698,7 @@ impl<'s> Walk<'s> {
             "import_from_statement" => {
                 let module = n.child_by_field_name("module_name").map_or("", |m| self.text(m));
                 let base = self.python_module(module);
+                self.import_all |= n.named_children(&mut n.walk()).any(|c| c.kind() == "wildcard_import");
                 for item in n.children_by_field_name("name", &mut n.walk()) {
                     let (path, alias) = self.python_name(item);
                     let name = alias.unwrap_or_else(|| path[0].clone());
@@ -739,6 +752,11 @@ impl<'s> Walk<'s> {
             base = next;
         }
         let root = self.text(base);
+        let python_super = |b: Node| b.child_by_field_name("function").is_some_and(|f| self.text(f) == "super");
+        let is_super = base.id() == object.id() && (base.kind() == "super" || base.kind() == "call" && python_super(base));
+        if let Some(owner) = self.top().owner.and_then(|i| self.names.get(i)).filter(|_| is_super) {
+            return self.call(name, Form::Super, vec![owner.clone(), self.text(name).to_owned()]);
+        }
         let own = base.kind() == "this" || self.lang == Lang::Python && matches!(root, "self" | "cls");
         if base.kind() == "identifier" && !own && !self.is_local(root) {
             path.push(root.to_owned());
