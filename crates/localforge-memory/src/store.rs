@@ -154,7 +154,8 @@ impl Anchor {
             )));
         }
         // A link inside the workspace can point out of it, or at a device that never ends.
-        let real = workspace.join(rel).canonicalize()?;
+        let real = workspace.join(rel).canonicalize()
+            .map_err(|e| MemoryError::Invalid(format!("cannot open {path}: {e}")))?;
         let meta = std::fs::metadata(&real)?;
         if !real.starts_with(workspace.canonicalize()?) || !meta.is_file() || meta.len() > MAX_ANCHOR {
             return Err(MemoryError::Invalid(format!(

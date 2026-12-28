@@ -405,13 +405,14 @@ impl Agent<'_> {
         };
         let id = self.store.record(&draft, self.embedder)?;
         let atom = self.store.atom(&id)?;
-        if atom.anchors.iter().all(|a| a.is_fresh(self.tools.root())) {
+        let root = self.tools.root();
+        let stale: Vec<_> = atom.anchors.iter().filter(|a| !a.is_fresh(root)).map(|a| a.path.as_str()).collect();
+        if stale.is_empty() {
             let lost = if atom.content.contains("[REDACTED]") { ", but parts that looked like secrets were removed" } else { "" };
             return Ok(format!("saved note {id}{lost}"));
         }
         // The same note was saved before and its files have changed since.
-        let paths: Vec<_> = atom.anchors.iter().map(|a| a.path.as_str()).collect();
-        bail!("note {id} already exists but is out of date, because these files changed: {}. Check them, then save it again with all of them in 'files'", paths.join(", "))
+        bail!("note {id} already exists but is out of date, because these files changed or are gone: {}. Check them, then save it again with all of them in 'files'. If one is gone, reword the note and leave that file out", stale.join(", "))
     }
 
     fn recall(&self, query: &str, seen: &[InContext]) -> Result<Recall> {
@@ -899,6 +900,23 @@ mod long_session_tests {
             let reply = text(sent.last().unwrap().last().unwrap());
             assert!(reply.starts_with("saved note") && reply.contains("removed") != whole, "{reply}");
         }
+    }
+
+    fn a_note_with_a_deleted_file_says_what_to_do() {
+        let (dir, mut store) = setup(2, 100);
+        let mut save = |content: &str, files: Value| {
+            let args = json!({"content": content, "kind": "fact", "files": files});
+            let (_, sent) = scripted(dir.path(), &mut store, 32_768, 1.0, move |n, _| (n == 0).then(|| ("memory_save", args.clone())));
+            text(sent.last().unwrap().last().unwrap()).to_owned()
+        };
+        let note = "login needs the parser and the session";
+        assert!(save(note, json!(["m0.rs", "m1.rs"])).starts_with("saved"));
+        std::fs::remove_file(dir.path().join("m1.rs")).unwrap();
+        let reply = save(note, json!(["m0.rs"]));
+        assert!(reply.contains("m1.rs") && !reply.contains("m0.rs") && reply.contains("reword"), "{reply}");
+        let reply = save(note, json!(["m0.rs", "m1.rs"]));
+        assert!(reply.starts_with("ERROR") && reply.contains("m1.rs"), "{reply}");
+        assert!(save("login needs the parser", json!(["m0.rs"])).starts_with("saved"));
     }
 
     #[test]
