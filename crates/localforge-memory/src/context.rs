@@ -476,6 +476,22 @@ mod tests {
         assert!(ctx.messages().last().unwrap().content.starts_with("000000"));
     }
 
+    #[test]
+    fn a_planned_sweep_folds_long_errors_and_keeps_short_ones() {
+        let mut ctx = WorkingContext::new(1000, SweepPolicy::for_window(32_768));
+        let mut folded = Vec::new();
+        for n in 0..8 {
+            ctx.push(Message::new(n * 2, Role::Assistant, "testing"));
+            let mut m = Message::new(n * 2 + 1, Role::Tool, body(n, if n == 1 { 900 } else { 3400 }));
+            m.is_error = true;
+            ctx.push(m);
+            folded.extend(ctx.maybe_sweep().into_iter().flat_map(|s| s.folded));
+        }
+        step(&mut ctx, 8, "a", &body(8, 3400));
+        folded.extend(ctx.maybe_sweep().unwrap().folded);
+        assert_eq!(folded, [1, 5]);
+    }
+
     fn failing(steps: i64, tokens: usize) -> WorkingContext {
         let mut ctx = WorkingContext::new(1000, SweepPolicy::for_window(32_768));
         for n in 0..steps {

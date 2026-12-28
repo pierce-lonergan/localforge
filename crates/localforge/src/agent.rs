@@ -858,6 +858,25 @@ mod long_session_tests {
     }
 
     #[test]
+    fn sweeps_are_repeated_until_the_prompt_fits() {
+        let (dir, mut store) = setup(1, 1000);
+        std::fs::write(dir.path().join("m9.rs"), "let big = 1;\n".repeat(900)).unwrap();
+        // Folding the small first output is not enough, so the errors have to go as well.
+        let (out, sent) = scripted(dir.path(), &mut store, 8192, 1.0, |n, _| match n {
+            0 => read(0),
+            1 | 2 => {
+                let print = if cfg!(windows) { format!("'run {n} failed; ' * 200") } else { format!("yes 'run {n} failed;' | head -200") };
+                Some(("run_command", json!({"command": format!("{print}; exit 101")})))
+            }
+            3 => read(9),
+            _ => None,
+        });
+        assert_eq!(out.unwrap().answer, "done");
+        let last = sent.last().unwrap();
+        assert!(text(&last[3]).starts_with("[FOLDED") && text(&last[5]).starts_with("[FOLDED"), "{}", text(&last[5]));
+    }
+
+    #[test]
     fn output_restored_twice_is_really_kept() {
         let (dir, mut store) = setup(56, 4200);
         let mut next = 0;

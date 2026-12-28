@@ -86,6 +86,16 @@ fn an_opposite_note_never_hides_the_users_note() {
 }
 
 #[test]
+fn a_less_trusted_copy_never_hides_the_users_note() {
+    let mut f = F::new();
+    let note = f.save("deploy with make release after tagging", Trust::UserAuthored, vec![]).unwrap();
+    for (trust, shown) in [(Trust::UntrustedExt, 1), (Trust::VerifiedTest, 1), (Trust::UserAuthored, 0)] {
+        let seen = InContext { trust, ..InContext::from(&note) };
+        assert_eq!(f.recall("how do I deploy a release", &[seen]).len(), shown, "{trust:?}");
+    }
+}
+
+#[test]
 fn a_correction_is_never_redundant() {
     let cache = |state: &str| format!("the response cache for the public search endpoint of the storefront is {state} in production deployments");
     let ports = |a: u32, b: u32| format!("the api listens on port {a} in staging and on port {b} in production");
