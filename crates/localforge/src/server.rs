@@ -92,7 +92,9 @@ impl Server {
                 next_note += Duration::from_secs(30);
             }
             if let Some(status) = self.child.try_wait()? {
-                let text = std::fs::read_to_string(log).unwrap_or_default();
+                // The log can hold file names in another encoding.
+                let text = std::fs::read(log).unwrap_or_default();
+                let text = String::from_utf8_lossy(&text);
                 let lines: Vec<&str> = text.lines().collect();
                 let tail = lines[lines.len().saturating_sub(12)..].join("\n");
                 bail!("llama-server stopped early ({status}). Last log lines:\n{tail}");
@@ -177,6 +179,17 @@ mod tests {
     #[test]
     fn a_server_given_by_name_becomes_a_full_path() {
         assert!(find_binary(Some(Path::new("Cargo.toml"))).unwrap().is_absolute());
+    }
+
+    #[test]
+    fn a_failed_start_shows_the_log_even_if_it_is_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        std::fs::write(&log, b"cannot allocate buffer for caf\xe9.gguf\n").unwrap();
+        let child = Command::new(if cfg!(windows) { "hostname" } else { "true" }).stdout(Stdio::null()).spawn().unwrap();
+        let client = Client::new("http://127.0.0.1:9", None, false).unwrap();
+        let err = Server { child, client }.wait_ready(Duration::from_secs(20), &log).unwrap_err().to_string();
+        assert!(err.contains("cannot allocate buffer"), "{err}");
     }
 
     #[test]
