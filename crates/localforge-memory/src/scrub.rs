@@ -7,7 +7,7 @@ const MASK: &str = "[REDACTED]";
 
 static TOKENS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
         r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
         r"\bgh[pousr]_[A-Za-z0-9]{20,}\b",
         r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
@@ -18,6 +18,8 @@ static TOKENS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\bglpat-[A-Za-z0-9_\-]{20,}",
         r"\bhttps://hooks\.slack\.com/services/[A-Za-z0-9/]{20,}",
         r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+        // Discord: an account number in base64, a time and a signature.
+        r"\b(?:[MNO][DTjz][A-Za-z0-9]{2}){3,}[A-Za-z0-9]{0,3}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{20,}",
     ]
     .iter()
     .map(|p| Regex::new(p).expect("static pattern"))
@@ -27,8 +29,8 @@ static TOKENS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// Patterns where group 1 is kept and the secret after it is replaced.
 static KEYED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r"(?i)(\bauthorization\s*:\s*(?:bearer|basic|token)\s+)[A-Za-z0-9_\-+/=.]{8,}",
-        r"(\b[a-z][a-z0-9+.\-]*://[^\s/:@]+:)[^\s/@]+@",
+        r#"(?i)(\bauthorization[\\"']*\s*:\s*[\\"']*(?:bearer|basic|token)\s+)[A-Za-z0-9_\-+/=.]{8,}"#,
+        r"(\b[a-z][a-z0-9+.\-]*://[^\s/:@]*:)[^\s/@]+@",
         // There can be a type before the value, as in `KEY: &str = "..."`. It has no digits, so
         // that it cannot be the value.
         r#"(?i)(\b[a-z0-9_\-]*(?:api[_-]?key|secret|token|passwd|password)["']?\??\s*(?:[:=]|:[^=,;(){}!"\n0-9]{1,60}=)\s*["'])[^"'\s]{8,}"#,
@@ -48,7 +50,7 @@ static KEYED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// quotes around the value may be escaped. `is_secret_value` decides on the value.
 static NAMED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)((?:\b|--)[a-z0-9_\-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|encryption[_-]?key|secret|token|passwd|password|pwd)[\\"']*\??\s*(?::[^=,;(){}!"\\\n0-9]{1,60}=|[:=])\s*[\\"']*)([^\s"'\\;,]{8,})"#,
+        r#"(?i)((?:\b|--)[a-z0-9_\-]*(?:(?:api|access|secret|private|primary|encryption)[_-]?key|secret|token|passwd|password|passphrase|[_-]pass|pwd)[\\"']*\??\s*(?::[^=,;(){}!"\\\n0-9]{1,60}=|[:=])\s*[\\"']*)([^\s"'\\;,]{8,})"#,
     )
     .expect("static pattern")
 });
@@ -250,6 +252,27 @@ mod tests {
             assert!(hits == 1 && !out.contains("correcthorse99"), "{out}");
         }
         assert!(!scrub(&fake("glpat-", 20)).0.contains("aB3d"));
+    }
+
+    #[test]
+    fn finds_secrets_in_common_project_files() {
+        for (before, secret, after) in [
+            ("REDIS_URL=redis://:", "s3cr3tpw99", "@localhost:6379/0"),
+            ("headers = {\"Authorization\": \"Bearer ", "3f9a0c517be24d6883f9a0c517be24d6", "\"}"),
+            ("headers: { 'Authorization': 'token ", "3f9a0c517be24d6883f9a0c517be24d6", "' }"),
+            ("DB_PASS=", "correcthorse99", ""),
+            ("smtp_pass: ", "correcthorse99", ""),
+            ("ssh_passphrase = \"", "correcthorse99", "\""),
+            ("discord_token: ", "MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7vRze4b7Cq4", ""),
+            ("COSMOS_PRIMARY_KEY=", "Zx81kQp2LmvB7nTr5==", ""),
+        ] {
+            assert_eq!(scrub(&format!("{before}{secret}{after}")).0, format!("{before}[REDACTED]{after}"));
+        }
+        let pgp = format!("-----BEGIN PGP {0} KEY BLOCK-----\n\nlQOYBF\n-----END PGP {0} KEY BLOCK-----\nend", "PRIVATE");
+        assert_eq!(scrub(&pgp).0, "[REDACTED]\nend");
+        for text in ["PRIMARY_KEY=customer_id", "SORT_KEY=createdAt", "bypass: level2cache", "token = auth.OAuth2ClientCredentials", "http://localhost:8080/a@b"] {
+            assert_eq!(scrub(text), (text.to_owned(), 0));
+        }
     }
 
     #[test]
