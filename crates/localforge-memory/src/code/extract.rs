@@ -11,6 +11,8 @@ const PARSE_LIMIT: Duration = Duration::from_secs(5);
 const MAX_SIGNATURE: usize = 160;
 const MAX_NAME: usize = 120;
 const MAX_NESTING: usize = 32;
+/// Imports of one name in one scope that are followed.
+const MAX_IMPORTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lang {
@@ -89,6 +91,7 @@ pub(super) struct Call {
     /// The last part is the name. A leading "" starts the path at the workspace root.
     pub path: Vec<String>,
     pub line: usize,
+    scope: usize,
 }
 
 #[derive(Debug, Default)]
@@ -108,8 +111,9 @@ pub(super) fn extract(path: &str, lang: Lang, src: &str) -> Parsed {
         lang: lang.family(),
         dir: path.split('/').rev().skip(1).map(str::to_owned).collect(),
         file: file_parts(path).pop().unwrap_or_default(),
-        frames: vec![Frame { depth: usize::MAX, place: Place::Module, caller: None, owner: None, names: 0, locals: vec![] }],
+        frames: vec![Frame { depth: usize::MAX, place: Place::Module, caller: None, owner: None, names: 0, locals: vec![], scope: 0 }],
         names: vec![],
+        scopes: vec![usize::MAX],
         locals: HashMap::new(),
         imports: HashMap::new(),
         constants: HashSet::new(),
@@ -152,6 +156,8 @@ struct Frame {
     /// How many names were open before this scope.
     names: usize,
     locals: Vec<String>,
+    /// Index in `Walk::scopes`.
+    scope: usize,
 }
 
 struct Walk<'s> {
@@ -163,10 +169,12 @@ struct Walk<'s> {
     file: String,
     frames: Vec<Frame>,
     names: Vec<String>,
+    /// For every scope so far, the last scope inside it.
+    scopes: Vec<usize>,
     /// Local names in open scopes. A call through one of them has no known target.
     locals: HashMap<String, usize>,
-    /// Local name to the full path it was imported from.
-    imports: HashMap<String, Vec<String>>,
+    /// Local name to the scopes that import it and the full paths it comes from.
+    imports: HashMap<String, Vec<(usize, Vec<String>)>>,
     constants: HashSet<String>,
     out: Parsed,
 }
@@ -214,6 +222,7 @@ impl<'s> Walk<'s> {
         let mut defined = false;
         while self.frames.last().is_some_and(|f| f.depth == depth) {
             let f = self.frames.pop().expect("checked above");
+            self.scopes[f.scope] = self.scopes.len() - 1;
             self.names.truncate(f.names);
             defined |= f.caller != self.top().caller;
             for name in f.locals {
@@ -235,7 +244,9 @@ impl<'s> Walk<'s> {
 
     fn open(&mut self, depth: usize, place: Place) {
         let (caller, owner) = (self.top().caller, self.top().owner);
-        self.frames.push(Frame { depth, place, caller, owner, names: self.names.len(), locals: vec![] });
+        let scope = self.scopes.len();
+        self.scopes.push(usize::MAX);
+        self.frames.push(Frame { depth, place, caller, owner, names: self.names.len(), locals: vec![], scope });
     }
 
     /// Open a scope whose name is added to everything inside it.
@@ -302,12 +313,28 @@ impl<'s> Walk<'s> {
         self.locals.get(name).is_some_and(|n| *n > 0)
     }
 
+    /// An import counts in the scope that holds it and in the scopes inside that one.
+    fn import(&mut self, name: String, path: Vec<String>) {
+        let scope = self.top().scope;
+        self.imports.entry(name).or_default().push((scope, path));
+    }
+
+    /// The paths of `name` in the nearest scope around `at` that imports it. There can be
+    /// several, as in `try: from a import x` with another module after `except`.
+    fn imported(&self, name: &str, at: usize) -> Vec<Vec<String>> {
+        let all = self.imports.get(name).map_or(&[][..], Vec::as_slice);
+        let around = |s: &usize| *s <= at && at <= self.scopes[*s];
+        let nearest = all.iter().map(|(s, _)| *s).filter(around).max();
+        let paths = all.iter().filter(|(s, _)| Some(*s) == nearest).map(|(_, p)| p.clone());
+        paths.take(MAX_IMPORTS).collect()
+    }
+
     // ---- calls ----
 
     fn call(&mut self, at: Node, form: Form, path: Vec<String>) {
         if path.last().is_some_and(|name| !name.is_empty() && name.len() <= MAX_NAME) {
             let line = at.start_position().row + 1;
-            self.out.calls.push(Call { caller: self.top().caller, form, path, line });
+            self.out.calls.push(Call { caller: self.top().caller, form, path, line, scope: self.top().scope });
         }
     }
 
@@ -331,14 +358,21 @@ impl<'s> Walk<'s> {
     fn finish(mut self) -> Parsed {
         let top: HashSet<&str> =
             self.out.symbols.iter().filter(|s| s.name == s.qualified).map(|s| s.name.as_str()).collect();
-        for c in &mut self.out.calls {
+        let mut calls = std::mem::take(&mut self.out.calls);
+        let mut more = Vec::new();
+        for c in &mut calls {
             if !matches!(c.form, Form::Bare | Form::Path) {
                 continue;
             }
             let root = c.path[0].clone();
-            if let Some(from) = self.imports.get(&root) {
-                c.path.splice(..1, from.iter().cloned());
+            let from = self.imported(&root, c.scope);
+            if !from.is_empty() {
                 c.form = Form::Path;
+                let mut paths = from.into_iter().map(|p| [&p, &c.path[1..]].concat()).collect::<Vec<_>>().into_iter();
+                let first = paths.next();
+                // One call can only be listed once for each path it may take.
+                more.extend(paths.map(|path| Call { path, ..*c }));
+                c.path = first.unwrap_or_default();
             } else if c.form == Form::Path
                 && self.lang != Lang::Rust
                 && !root.starts_with(char::is_uppercase)
@@ -349,10 +383,12 @@ impl<'s> Walk<'s> {
                 c.form = Form::Method;
             }
         }
+        calls.append(&mut more);
         // Of several TypeScript overloads keep the one with a body, or else the first.
         let mut seen: HashSet<String> =
             self.out.symbols.iter().filter(|s| !s.bodiless).map(|s| s.qualified.clone()).collect();
         self.out.symbols.retain(|s| !s.bodiless || seen.insert(s.qualified.clone()));
+        self.out.calls = calls;
         self.out
     }
 
@@ -562,17 +598,17 @@ impl<'s> Walk<'s> {
                     let mut path = join(self.rust_path(p));
                     // `use a::{self as b}` names the module itself.
                     path.truncate(path.iter().rposition(|p| p != "self").map_or(1, |i| i + 1));
-                    self.imports.insert(self.text(alias).to_owned(), self.rust_rooted(path));
+                    self.import(self.text(alias).to_owned(), self.rust_rooted(path));
                 }
             }
             "self" => {
                 if let Some(name) = before.last() {
-                    self.imports.insert(name.clone(), self.rust_rooted(before.to_vec()));
+                    self.import(name.clone(), self.rust_rooted(before.to_vec()));
                 }
             }
             "identifier" | "scoped_identifier" => {
                 let path = join(self.rust_path(n));
-                self.imports.insert(path.last().cloned().unwrap_or_default(), self.rust_rooted(path));
+                self.import(path.last().cloned().unwrap_or_default(), self.rust_rooted(path));
             }
             _ => {}
         }
@@ -611,9 +647,9 @@ impl<'s> Walk<'s> {
                 for item in n.children_by_field_name("name", &mut n.walk()) {
                     let (path, alias) = self.python_name(item);
                     match alias {
-                        Some(a) => self.imports.insert(a, path),
-                        None => self.imports.insert(path[0].clone(), path[..1].to_vec()),
-                    };
+                        Some(a) => self.import(a, path),
+                        None => self.import(path[0].clone(), path[..1].to_vec()),
+                    }
                 }
                 return false;
             }
@@ -623,7 +659,7 @@ impl<'s> Walk<'s> {
                 for item in n.children_by_field_name("name", &mut n.walk()) {
                     let (path, alias) = self.python_name(item);
                     let name = alias.unwrap_or_else(|| path[0].clone());
-                    self.imports.insert(name, [base.as_slice(), &path].concat());
+                    self.import(name, [base.as_slice(), &path].concat());
                 }
                 return false;
             }
@@ -795,7 +831,7 @@ impl<'s> Walk<'s> {
                 "identifier" => self.js_named(&from, part, part),
                 "namespace_import" => {
                     if let Some(name) = part.named_child(0) {
-                        self.imports.insert(self.text(name).to_owned(), from.clone());
+                        self.import(self.text(name).to_owned(), from.clone());
                     }
                 }
                 _ => {
@@ -811,7 +847,7 @@ impl<'s> Walk<'s> {
 
     fn js_named(&mut self, from: &[String], name: Node, local: Node) {
         let path = [from, &[self.text(name).to_owned()]].concat();
-        self.imports.insert(self.text(local).to_owned(), path);
+        self.import(self.text(local).to_owned(), path);
     }
 
     /// The module name in `require('./x')`.
@@ -824,7 +860,7 @@ impl<'s> Walk<'s> {
     fn js_require(&mut self, name: Node, source: &str) {
         let from = self.js_module(source);
         if name.kind() == "identifier" {
-            self.imports.insert(self.text(name).to_owned(), from);
+            self.import(self.text(name).to_owned(), from);
             return;
         }
         for item in name.named_children(&mut name.walk()) {

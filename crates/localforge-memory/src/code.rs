@@ -908,6 +908,30 @@ mod tests {
     }
 
     #[test]
+    fn imports_count_only_in_their_own_scope() {
+        let mut p = Project::new(&[
+            (
+                "cli.py",
+                "def json_cmd(x):\n    from as_json import render\n    render(x)\n\ndef text_cmd(x):\n    from as_text import render\n    render(x)\n\n\
+                 try:\n    from fast import load\nexcept ImportError:\n    from slow import load\nload()\n",
+            ),
+            ("as_json.py", "def render(x):\n    pass\n"),
+            ("as_text.py", "def render(x):\n    pass\n"),
+            ("fast.py", "def load():\n    pass\n"),
+            ("slow.py", "def load():\n    pass\n"),
+            ("src/fake.rs", "pub fn read() {}\n"),
+            ("src/work.rs", "fn read() {}\npub fn run() { read(); }\nmod tests {\n    use crate::fake::read;\n    fn t() { read(); }\n}\n"),
+        ]);
+        p.index();
+        assert_eq!(p.callers("as_json.render"), ["cli.py:3 json_cmd 0.8 as_json.py:render"]);
+        assert_eq!(p.callers("as_text.render"), ["cli.py:7 text_cmd 0.8 as_text.py:render"]);
+        assert_eq!(p.callers("fast.load"), ["cli.py:13 - 0.8 fast.py:load"]);
+        assert_eq!(p.callers("slow.load"), ["cli.py:13 - 0.8 slow.py:load"]);
+        assert_eq!(p.callers("work::read"), ["src/work.rs:2 run 0.9 src/work.rs:read"]);
+        assert_eq!(p.callers("fake::read"), ["src/work.rs:5 tests::t 0.8 src/fake.rs:read"]);
+    }
+
+    #[test]
     fn updates_follow_content_and_relink_unchanged_callers() {
         let mut p = Project::new(&[
             ("a.py", "from b import go\n\ndef main():\n    go()\n"),
