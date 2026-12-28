@@ -792,6 +792,25 @@ mod long_session_tests {
     }
 
     #[test]
+    fn long_edits_do_not_fill_the_window() {
+        let (dir, mut store) = setup(0, 0);
+        let code = |n: usize| format!("pub fn f{n}() -> u32 {{ {n} }}\n").repeat(400);
+        let (out, sent) = scripted(dir.path(), &mut store, 32_768, 1.0, move |n, _| match n {
+            0..12 => Some(("edit_file", json!({"path": format!("new{n}.rs"), "search": "", "replace": code(n)}))),
+            12 => Some(("restore_turn", json!({"turn": 2}))),
+            13 => Some(("edit_file", json!({"path": "copy.rs", "search": "", "replace": "[FOLDED turn=2 chars=10800 -> ...]"}))),
+            _ => None,
+        });
+        assert_eq!(out.unwrap().answer, "done");
+        let last = sent.last().unwrap();
+        let args = |i: usize| serde_json::from_str::<Value>(last[i]["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args(2)["path"], "new0.rs", "what the call did must stay visible");
+        assert!(args(2)["replace"].as_str().unwrap().contains("restore_turn(2)"));
+        assert_eq!(text(&last[27]).matches("pub fn f0()").count(), 400, "the restored call is not complete");
+        assert!(text(&last[29]).starts_with("ERROR") && !dir.path().join("copy.rs").exists(), "a marker was written to a file");
+    }
+
+    #[test]
     fn notes_that_were_folded_can_be_recalled_again() {
         let (dir, mut store) = setup(24, 4000);
         let note = AtomDraft {

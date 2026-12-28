@@ -319,6 +319,8 @@ impl Tools {
     fn edit_file(&mut self, args: &Value) -> Result<String> {
         let path = arg(args, "path")?;
         let (search, replace) = (arg(args, "search")?, arg(args, "replace")?);
+        // Calls that were folded away show this marker, and a model may copy it.
+        ensure!(!replace.trim_start().starts_with("[FOLDED turn="), "'replace' is the marker of folded text; write the text itself");
         let full = self.resolve(path, true)?;
         if search.trim().is_empty() {
             // A blank file has no text that 'search' could name.

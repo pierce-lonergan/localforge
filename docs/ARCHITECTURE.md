@@ -29,7 +29,7 @@ Messages are only ever added at the end. Notes found in memory go into the user'
 
 Old tool output is counted as dead once it is six steps old. Each step, the dead tokens add to a running cost. When that cost reaches the price of re-reading the text that would follow a sweep, and at least 6,000 tokens are dead, all dead output is folded in one batch. A sweep also happens when at least 4,000 tokens are dead (less in a small window) and the prompt passes 75% of the window, 32K tokens, or 90% of what is left after the reply, whichever is smallest. These limits are starting values, not calibrated ones, and the method is a heuristic with no proven bound.
 
-If the prompt still does not fit, everything before the latest step is folded. Short errors, and output the model keeps asking for, go last.
+If the prompt still does not fit, everything before the latest step is folded, including long arguments of tool calls such as the text of a new file. Short errors, and output the model keeps asking for, go last.
 
 The output of all tool calls in one step shares a quarter of the window. Restored text is never cut for this. If it does not fit, the model is asked to restore it in a step of its own.
 

@@ -6,7 +6,7 @@
 //! Folding is reversible, because the original text is kept.
 
 use crate::estimate_tokens;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,8 +223,9 @@ impl WorkingContext {
         }
     }
 
-    /// Last resort before the window overflows: fold all but the latest step. Call again if
-    /// it still does not fit.
+    /// Last resort before the window overflows: fold all but the latest step, including long
+    /// arguments of tool calls, such as the text of a new file. Call again if it still does
+    /// not fit.
     ///
     /// If that frees nothing, short errors and output exempted by `RESTORE_LIMIT` go as
     /// well. `None` means nothing is left to fold.
@@ -243,9 +244,10 @@ impl WorkingContext {
         self.limit = limit;
     }
 
-    /// The exact text of a tool message, whether or not it has been folded.
+    /// The exact text of a tool message, whether or not it has been folded, or of the calls
+    /// in a message that has.
     pub fn original(&self, turn: i64) -> Option<&str> {
-        let e = self.entries.iter().find(|e| e.msg.turn == turn && e.msg.role == Role::Tool)?;
+        let e = self.entries.iter().find(|e| e.msg.turn == turn && (e.msg.role == Role::Tool || e.folded))?;
         Some(e.original.as_deref().unwrap_or(&e.msg.content))
     }
 
@@ -286,7 +288,13 @@ impl WorkingContext {
 
     fn sweep(&mut self, reason: SweepReason, recent: usize) -> Option<SweepReport> {
         let targets: Vec<usize> = (0..self.entries.len())
-            .filter(|&i| self.foldable(&self.entries[i], recent))
+            .filter(|&i| {
+                let e = &self.entries[i];
+                self.foldable(e, recent)
+                    || reason == SweepReason::Emergency
+                        && e.step + recent <= self.step
+                        && short_calls(&e.msg, self.policy.min_fold_tokens).is_some()
+            })
             .collect();
         self.fold(reason, targets)
     }
@@ -296,9 +304,14 @@ impl WorkingContext {
         let before = self.tokens();
         let mut folded = Vec::with_capacity(targets.len());
         for i in targets {
+            let short = short_calls(&self.entries[i].msg, self.policy.min_fold_tokens);
             let e = &mut self.entries[i];
-            let stub = stub(&e.msg, &e.hash);
-            e.original = Some(std::mem::replace(&mut e.msg.content, stub));
+            if short.is_some() {
+                e.original = std::mem::replace(&mut e.msg.tool_calls, short).map(|c| c.to_string());
+            } else {
+                let stub = stub(&e.msg, &e.hash);
+                e.original = Some(std::mem::replace(&mut e.msg.content, stub));
+            }
             e.tokens = message_tokens(&e.msg);
             e.folded = true;
             folded.push(e.msg.turn);
@@ -311,6 +324,29 @@ impl WorkingContext {
             tokens_to_reprocess: self.entries[first..].iter().map(|e| e.tokens).sum(),
         })
     }
+}
+
+/// The tool calls of a message with long text arguments replaced by a marker, or `None` if
+/// there are none. The arguments stay valid JSON, because chat templates parse them.
+fn short_calls(m: &Message, min_tokens: usize) -> Option<Value> {
+    let mut calls = m.tool_calls.clone()?;
+    let mut changed = false;
+    for args in calls.as_array_mut()?.iter_mut().filter_map(|c| c.pointer_mut("/function/arguments")) {
+        // Most servers send the arguments as JSON text, some as an object.
+        let mut v = args.as_str().map_or(args.clone(), |s| serde_json::from_str(s).unwrap_or_default());
+        let mut cut = false;
+        for x in v.as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
+            let Some(s) = x.as_str().filter(|s| estimate_tokens(s) >= min_tokens) else { continue };
+            let n = s.chars().count();
+            *x = json!(format!("[FOLDED turn={0} chars={n} -> call restore_turn({0}) for the exact text]", m.turn));
+            cut = true;
+        }
+        if cut {
+            *args = if args.is_string() { json!(v.to_string()) } else { v };
+            changed = true;
+        }
+    }
+    changed.then_some(calls)
 }
 
 fn key(m: &Message) -> (String, String) {
