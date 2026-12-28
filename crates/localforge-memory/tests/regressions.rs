@@ -122,6 +122,11 @@ fn common_words_neither_match_nor_use_up_the_term_limit() {
         f.save(c, Trust::UserAuthored, vec![]).unwrap();
     }
     assert!(f.recall("fix the crash in the tokenizer", &[]).is_empty());
+    // This note happens to be close to the vector that an empty query gets.
+    f.save("`admit` can veto an item given the picks so far,", Trust::UserAuthored, vec![]).unwrap();
+    for q in ["what should I do now", "please do it", "???"] {
+        assert!(f.recall(q, &[]).is_empty(), "{q}");
+    }
     let long = "I would like you to look at this project and find out why it is that when we run the import for one of our larger customers it takes so much longer than it did before the last release, and then fix it, but only if zstd dictionaries are involved";
     assert_eq!(f.recall(long, &[]), ["zstd dictionaries must be rebuilt with make dict"]);
 }

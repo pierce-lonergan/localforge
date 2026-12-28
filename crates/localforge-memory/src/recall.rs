@@ -69,7 +69,8 @@ impl Store {
         embedder: &dyn Embedder,
         opts: &RecallOptions,
     ) -> Result<Recall> {
-        if scopes.is_empty() || query.trim().is_empty() {
+        // Common words alone name no topic. Their vector is a placeholder that some notes match.
+        if scopes.is_empty() || fts_query(query).is_none() {
             return Ok(Recall::default());
         }
         let q = embedder.embed(query, EmbedKind::Query)?;
