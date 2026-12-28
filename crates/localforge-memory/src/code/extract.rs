@@ -65,6 +65,8 @@ pub(super) struct Symbol {
     pub signature: String,
     /// Defined inside a function, so code elsewhere cannot name it.
     pub local: bool,
+    /// The default export of its file, so an import can give it any name.
+    pub default: bool,
     /// A TypeScript signature without a body, which may be one of several overloads.
     bodiless: bool,
 }
@@ -117,6 +119,7 @@ pub(super) fn extract(path: &str, lang: Lang, src: &str) -> Parsed {
         locals: HashMap::new(),
         imports: HashMap::new(),
         constants: HashSet::new(),
+        defaults: HashSet::new(),
         out: Parsed { partial: tree.root_node().has_error(), ..Parsed::default() },
     };
     walk.dir.reverse();
@@ -176,6 +179,8 @@ struct Walk<'s> {
     /// Local name to the scopes that import it and the full paths it comes from.
     imports: HashMap<String, Vec<(usize, Vec<String>)>>,
     constants: HashSet<String>,
+    /// Names that a JavaScript file exports as its default.
+    defaults: HashSet<String>,
     out: Parsed,
 }
 
@@ -278,6 +283,7 @@ impl<'s> Walk<'s> {
             end: n.end_position().row + 1,
             signature: signature(self.src, n, cut),
             local,
+            default: false,
             bodiless: matches!(n.kind(), "function_signature" | "method_signature" | "abstract_method_signature"),
         });
         if place != Place::Module {
@@ -368,7 +374,7 @@ impl<'s> Walk<'s> {
             let from = self.imported(&root, c.scope);
             if !from.is_empty() {
                 c.form = Form::Path;
-                let mut paths = from.into_iter().map(|p| [&p, &c.path[1..]].concat()).collect::<Vec<_>>().into_iter();
+                let mut paths = from.into_iter().map(|p| through(self.lang, p, &c.path)).collect::<Vec<_>>().into_iter();
                 let first = paths.next();
                 // One call can only be listed once for each path it may take.
                 more.extend(paths.map(|path| Call { path, ..*c }));
@@ -384,6 +390,9 @@ impl<'s> Walk<'s> {
             }
         }
         calls.append(&mut more);
+        for s in &mut self.out.symbols {
+            s.default = s.name == s.qualified && self.defaults.contains(&s.name);
+        }
         // Of several TypeScript overloads keep the one with a body, or else the first.
         let mut seen: HashSet<String> =
             self.out.symbols.iter().filter(|s| !s.bodiless).map(|s| s.qualified.clone()).collect();
@@ -741,6 +750,12 @@ impl<'s> Walk<'s> {
             "pair" => self.define_member(n, depth, "key"),
             "variable_declarator" => self.declarator(n, depth),
             "assignment_expression" if self.top().place == Place::Module => self.assigned_function(n, depth),
+            "export_statement" if n.children(&mut n.walk()).any(|c| c.kind() == "default") => {
+                self.export_default(n.child_by_field_name("value").or(n.child_by_field_name("declaration")));
+            }
+            "export_specifier" if n.child_by_field_name("alias").is_some_and(|a| self.text(a) == "default") => {
+                self.export_default(n.child_by_field_name("name"));
+            }
             "arrow_function" | "function_expression" | "generator_function" | "for_statement"
             | "for_in_statement" | "catch_clause" => self.open(depth, Place::Code),
             // The braces of a namespace are not a new scope.
@@ -804,17 +819,28 @@ impl<'s> Walk<'s> {
         self.define(n, depth, self.text(name), kind, place, cut);
     }
 
+    /// Remember the name of an exported definition or variable.
+    fn export_default(&mut self, value: Option<Node>) {
+        let name = value.and_then(|v| if v.kind() == "identifier" { Some(v) } else { v.child_by_field_name("name") });
+        self.defaults.extend(name.map(|n| self.text(n).to_owned()));
+    }
+
     /// `exports.run = function () {}` and `Foo.prototype.run = () => {}`.
     fn assigned_function(&mut self, n: Node, depth: usize) {
         let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else {
             return;
         };
+        if self.text(left) == "module.exports" {
+            self.export_default(Some(right));
+        }
         let mut parts: Vec<&str> = self.text(left).split('.').map(str::trim).collect();
         parts.retain(|p| !matches!(*p, "module" | "exports" | "prototype" | "window" | "globalThis"));
         if !is_function(&right) || parts.len() > 2 {
             return;
         }
-        let Some(name) = parts.pop() else { return };
+        // `module.exports = function name() {}` has its name on the right.
+        let named = || right.child_by_field_name("name").map(|n| self.text(n));
+        let Some(name) = parts.pop().or_else(named) else { return };
         let kind = if parts.is_empty() { "function" } else { "method" };
         if let Some(owner) = parts.pop() {
             self.open_named(depth, Place::Type, owner.to_owned());
@@ -828,10 +854,13 @@ impl<'s> Walk<'s> {
         let clause = n.named_children(&mut n.walk()).find(|c| c.kind() == "import_clause");
         for part in clause.into_iter().flat_map(|c| c.named_children(&mut c.walk()).collect::<Vec<_>>()) {
             match part.kind() {
-                "identifier" => self.js_named(&from, part, part),
+                "identifier" => {
+                    let name = self.text(part).to_owned();
+                    self.import(name.clone(), [from.as_slice(), &["default".to_owned(), name]].concat());
+                }
                 "namespace_import" => {
                     if let Some(name) = part.named_child(0) {
-                        self.import(self.text(name).to_owned(), from.clone());
+                        self.js_module_as(&from, name);
                     }
                 }
                 _ => {
@@ -850,6 +879,10 @@ impl<'s> Walk<'s> {
         self.import(self.text(local).to_owned(), path);
     }
 
+    fn js_module_as(&mut self, from: &[String], local: Node) {
+        self.import(self.text(local).to_owned(), [from, &["default".to_owned()]].concat());
+    }
+
     /// The module name in `require('./x')`.
     fn required(&self, v: Node) -> Option<String> {
         let f = v.child_by_field_name("function").filter(|_| v.kind() == "call_expression")?;
@@ -860,8 +893,7 @@ impl<'s> Walk<'s> {
     fn js_require(&mut self, name: Node, source: &str) {
         let from = self.js_module(source);
         if name.kind() == "identifier" {
-            self.import(self.text(name).to_owned(), from);
-            return;
+            return self.js_module_as(&from, name);
         }
         for item in name.named_children(&mut name.walk()) {
             match (item.child_by_field_name("key"), item.child_by_field_name("value")) {
@@ -883,6 +915,20 @@ impl<'s> Walk<'s> {
         path.extend(parts.map(str::to_owned));
         path
     }
+}
+
+/// The path of a call through an import. In JavaScript, `default` in an import stands for a
+/// whole module if it is the last part, or else for the default export with its local name.
+/// It stays only where the import itself is called.
+fn through(lang: Lang, mut import: Vec<String>, call: &[String]) -> Vec<String> {
+    let rest = &call[1..];
+    match import.iter().rev().take(2).position(|p| p == "default" && lang == Lang::JavaScript) {
+        Some(0) if rest.is_empty() => import.push(call[0].clone()),
+        Some(at) if !rest.is_empty() => drop(import.remove(import.len() - 1 - at)),
+        _ => {}
+    }
+    import.extend_from_slice(rest);
+    import
 }
 
 /// Which part of a node holds new local names, and whether they start after the node.

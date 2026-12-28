@@ -44,6 +44,13 @@ impl Target {
         above.last().map_or(inside.is_empty(), |last| last == inside)
     }
 
+    /// Whether it is defined in the module at `path`, which can be a file or a folder.
+    pub(super) fn is_in(&self, path: &[String]) -> bool {
+        let file = &self.path[..self.in_file];
+        let folder = file.split_last().filter(|(name, folder)| is_index(name) && !folder.is_empty());
+        names(path, file) || folder.is_some_and(|(_, folder)| names(path, folder))
+    }
+
     fn scope(&self) -> &[String] {
         &self.path[self.in_file..self.path.len() - 1]
     }

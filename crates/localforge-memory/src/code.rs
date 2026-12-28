@@ -54,9 +54,12 @@ CREATE TABLE code_symbols (
   start_line INTEGER NOT NULL,
   end_line   INTEGER NOT NULL,
   signature  TEXT NOT NULL,
-  local      INTEGER NOT NULL
+  local      INTEGER NOT NULL,
+  -- `default` for the default export of a file, which can be imported under any name.
+  alias      TEXT
 );
 CREATE INDEX code_symbols_name ON code_symbols(name);
+CREATE INDEX code_symbols_alias ON code_symbols(alias) WHERE alias IS NOT NULL;
 CREATE INDEX code_symbols_file ON code_symbols(file);
 -- Every call as written, so it can be linked again when a definition elsewhere changes.
 CREATE TABLE code_calls (
@@ -389,10 +392,10 @@ impl Store {
         let mut rows = HashMap::new();
         for s in &parsed.symbols {
             tx.prepare_cached(
-                "INSERT INTO code_symbols (file, name, qualified, kind, start_line, end_line, signature, local) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO code_symbols (file, name, qualified, kind, start_line, end_line, signature, local, alias) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?
-            .execute(params![file, s.name, s.qualified, s.kind, s.start as i64, s.end as i64, scrub(&s.signature).0, s.local])?;
+            .execute(params![file, s.name, s.qualified, s.kind, s.start as i64, s.end as i64, scrub(&s.signature).0, s.local, s.default.then_some("default")])?;
             rows.insert(s.id, tx.last_insert_rowid());
         }
         for c in &parsed.calls {
@@ -403,7 +406,10 @@ impl Store {
             )?
             .execute(params![file, caller, c.form as i64, c.path.last(), c.path.join("/"), object, c.line as i64])?;
         }
-        let names: HashSet<&str> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        let mut names: HashSet<&str> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        if parsed.symbols.iter().any(|s| s.default) {
+            names.insert("default");
+        }
         for name in names {
             relink(&tx, project, name)?;
         }
@@ -489,6 +495,16 @@ impl Named {
                 return found;
             }
         }
+        if let Some(from) = site.path.strip_suffix(&["default".to_owned(), name.to_owned()]).filter(|_| site.object().is_some()) {
+            // The import chose the name, so ask the module first.
+            let fits = |t: &&Target| t.lang == site.lang && t.is_in(from);
+            let found: Vec<i64> = self.targets["default"].iter().filter(fits).map(|t| t.id).collect();
+            if let [id] = found[..] {
+                return (vec![id], UNIQUE);
+            }
+            let path = [from, &[name.to_owned()]].concat();
+            return resolve::resolve(&Site { path, scope: vec![], ..*site }, targets);
+        }
         let found = resolve::resolve(site, targets);
         if let (true, Some(object)) = (found.0.is_empty(), site.object()) {
             // `session.commit()` on a value from this project. Its type is not known.
@@ -518,8 +534,9 @@ fn relink(tx: &Transaction, project: &str, name: &str) -> Result<()> {
 fn forget(tx: &Transaction, project: &str, path: &str) -> Result<()> {
     let names = tx
         .prepare_cached(
-            "SELECT DISTINCT s.name FROM code_symbols s JOIN code_files f ON f.id = s.file \
-             WHERE f.project = ?1 AND f.path = ?2",
+            "SELECT s.name FROM code_symbols s JOIN code_files f ON f.id = s.file WHERE f.project = ?1 AND f.path = ?2 \
+             UNION SELECT s.alias FROM code_symbols s JOIN code_files f ON f.id = s.file \
+             WHERE f.project = ?1 AND f.path = ?2 AND s.alias IS NOT NULL",
         )?
         .query_map([project, path], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -533,7 +550,7 @@ fn forget(tx: &Transaction, project: &str, path: &str) -> Result<()> {
 fn targets(tx: &Transaction, project: &str, name: &str) -> Result<Vec<Target>> {
     let mut stmt = tx.prepare_cached(
         "SELECT s.id, s.file, f.path, s.kind, s.local, s.qualified FROM code_symbols s \
-         JOIN code_files f ON f.id = s.file WHERE f.project = ?1 AND s.name = ?2",
+         JOIN code_files f ON f.id = s.file WHERE f.project = ?1 AND (s.name = ?2 OR s.alias = ?2)",
     )?;
     let rows = stmt.query_map([project, name], |r| {
         Ok(Target::new(r.get(0)?, r.get(1)?, &r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, &r.get::<_, String>(5)?))
@@ -974,6 +991,32 @@ mod tests {
         p.write("log.ts", "export const logger = make();\n");
         p.index();
         assert_eq!(p.callers("info"), ["use.ts:2 - 0.5 types.ts:Logger.info"]);
+    }
+
+    #[test]
+    fn default_exports_are_found_under_any_name() {
+        let mut p = Project::new(&[
+            ("server.js", "export default function createServer() {}\nexport function other() {}\n"),
+            ("thing.js", "module.exports = function buildThing() {};\n"),
+            ("lib/index.js", "class Lib { static make() {} }\nmodule.exports = Lib;\n"),
+            ("late.ts", "const start = () => 1;\nexport { start as default };\n"),
+            (
+                "main.js",
+                "import serve, { other } from './server.js';\nimport begin from './late';\nserve();\nother();\nbegin();\n\
+                 const thing = require('./thing');\nconst Kit = require('./lib');\nthing();\nnew Kit();\nKit.make();\n",
+            ),
+        ]);
+        p.index();
+        assert_eq!(p.outline("thing.js"), ["function buildThing 1-1"]);
+        assert_eq!(p.callers("createServer"), ["main.js:3 - 0.8 server.js:createServer"]);
+        assert_eq!(p.callers("other"), ["main.js:4 - 0.8 server.js:other"]);
+        assert_eq!(p.callers("start"), ["main.js:5 - 0.8 late.ts:start"]);
+        assert_eq!(p.callers("buildThing"), ["main.js:8 - 0.8 thing.js:buildThing"]);
+        assert_eq!(p.callers("Lib"), ["main.js:9 - 0.8 lib/index.js:Lib"]);
+        assert_eq!(p.callers("make"), ["main.js:10 - 0.8 lib/index.js:Lib.make"]);
+        p.write("server.js", "function a() {}\nexport default function b() {}\n");
+        p.index();
+        assert_eq!(p.callers("b"), ["main.js:3 - 0.8 server.js:b"], "main.js was not read again");
     }
 
     #[test]
