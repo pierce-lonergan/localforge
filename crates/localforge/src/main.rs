@@ -1,5 +1,6 @@
 mod agent;
 mod bench;
+mod code;
 mod gguf;
 mod llm;
 mod plan;
@@ -60,6 +61,11 @@ enum Cmd {
         #[command(subcommand)]
         command: MemoryCmd,
         #[arg(long, default_value = ".", global = true)]
+        workspace: PathBuf,
+    },
+    /// Build or update the code index of a project
+    Index {
+        #[arg(long, default_value = ".")]
         workspace: PathBuf,
     },
     /// Measure prompt cache reuse for different context strategies
@@ -216,6 +222,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Memory { command, workspace } => memory(command, &workspace),
+        Cmd::Index { workspace } => code::index(&workspace),
         Cmd::BenchCache { model, steps, json } => {
             let (backend, n_ctx) = model.connect()?;
             let rows = bench::run(backend.client(), &model.model, n_ctx, steps, |r| {

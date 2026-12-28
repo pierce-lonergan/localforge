@@ -232,6 +232,7 @@ impl Agent<'_> {
                 let text = self.note_recall(&recall, seen);
                 Ok(if text.is_empty() { "[nothing new in memory]".into() } else { text })
             }
+            "code_query" => crate::code::query(self.store, &self.project, self.tools.root(), args),
             "memory_save" => self.save(args),
             "restore_turn" => {
                 let turn = args["turn"].as_i64().context("missing number argument 'turn'")?;
@@ -402,6 +403,32 @@ mod tests {
         let (out, reqs) = run(vec![cut.clone(), cut.clone(), cut], dir.path(), &mut store, 10);
         assert!(out.is_err_and(|e| e.to_string().contains("--max-output")));
         assert_eq!(reqs.len(), 3);
+    }
+
+    #[test]
+    fn code_questions_are_answered_from_a_fresh_index() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.py"), "def greet():\n    pass\n\ndef main():\n    greet()\n").unwrap();
+        let mut store = Store::in_memory(&HashEmbedder::new(256)).unwrap();
+        let edit = json!({"path": "a.py", "search": "def main():", "replace": "def start():\n    greet()\n\ndef main():"});
+        let (out, reqs) = run(
+            vec![
+                calls("code_query", json!({"kind": "symbol", "name": "greet"})),
+                calls("edit_file", edit),
+                calls("code_query", json!({"kind": "callers", "name": "greet"})),
+                calls("code_query", json!({"kind": "nope", "name": "greet"})),
+                says("done"),
+            ],
+            dir.path(),
+            &mut store,
+            10,
+        );
+        assert_eq!(out.unwrap().answer, "done");
+        assert!(reqs[0]["tools"][8]["function"]["name"] == "code_query");
+        let messages = reqs[4]["messages"].as_array().unwrap();
+        assert_eq!(messages[3]["content"], "a.py:1-2 function greet | def greet()");
+        assert_eq!(messages[7]["content"], "[2 call(s) to greet a.py:1]\na.py:5 start\na.py:8 main");
+        assert!(messages[9]["content"].as_str().unwrap().starts_with("ERROR: kind must be"));
     }
 
     #[test]

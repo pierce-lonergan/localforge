@@ -1,0 +1,866 @@
+//! Code index: where symbols are defined and which calls lead to them.
+//!
+//! Everything here comes from the files and can be rebuilt at any time. Calls are linked
+//! by name, not by type, so every link has a confidence and unclear ones keep all their
+//! possible targets.
+
+mod extract;
+mod resolve;
+
+use crate::scrub::scrub;
+use crate::store::Store;
+use crate::{MemoryError, Result};
+use extract::{Form, Lang, Parsed};
+use resolve::{Site, Target};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// Defined in the file that calls it.
+pub const SAME_FILE: f64 = 0.9;
+/// The only definition in the project that fits the path or import.
+pub const UNIQUE: f64 = 0.8;
+/// The only definition with this name, but the call does not say where it points.
+pub const NAME_ONLY: f64 = 0.5;
+/// One of several definitions that fit.
+pub const AMBIGUOUS: f64 = 0.2;
+
+const MAX_FILE: u64 = 1 << 20;
+const SKIP_DIRS: &[&str] = &[".git", ".localforge", "target", "node_modules", "dist", ".venv"];
+/// Calls linked per transaction, so other users of the database get a turn.
+const LINK_BATCH: usize = 5_000;
+
+/// Change this when the tables or the extractor change. Old indexes are then rebuilt.
+const VERSION: &str = "1";
+
+const DROP: &str = "DROP TABLE IF EXISTS code_edges; DROP TABLE IF EXISTS code_calls;
+DROP TABLE IF EXISTS code_symbols; DROP TABLE IF EXISTS code_files;";
+
+const SCHEMA: &str = r#"
+CREATE TABLE code_files (
+  id      INTEGER PRIMARY KEY,
+  project TEXT NOT NULL,
+  path    TEXT NOT NULL,
+  hash    TEXT NOT NULL,
+  partial INTEGER NOT NULL,
+  UNIQUE (project, path)
+);
+CREATE TABLE code_symbols (
+  id         INTEGER PRIMARY KEY,
+  file       INTEGER NOT NULL REFERENCES code_files(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  qualified  TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  start_line INTEGER NOT NULL,
+  end_line   INTEGER NOT NULL,
+  signature  TEXT NOT NULL,
+  local      INTEGER NOT NULL
+);
+CREATE INDEX code_symbols_name ON code_symbols(name);
+CREATE INDEX code_symbols_file ON code_symbols(file);
+-- Every call as written, so it can be linked again when a definition elsewhere changes.
+CREATE TABLE code_calls (
+  id     INTEGER PRIMARY KEY,
+  file   INTEGER NOT NULL REFERENCES code_files(id) ON DELETE CASCADE,
+  caller INTEGER REFERENCES code_symbols(id) ON DELETE CASCADE,
+  form   INTEGER NOT NULL,
+  name   TEXT NOT NULL,
+  path   TEXT NOT NULL,
+  line   INTEGER NOT NULL,
+  linked INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX code_calls_name ON code_calls(name) WHERE linked = 1;
+CREATE INDEX code_calls_file ON code_calls(file);
+CREATE INDEX code_calls_caller ON code_calls(caller);
+CREATE INDEX code_calls_todo ON code_calls(file) WHERE linked = 0;
+CREATE TABLE code_edges (
+  call       INTEGER NOT NULL REFERENCES code_calls(id) ON DELETE CASCADE,
+  caller     INTEGER REFERENCES code_symbols(id) ON DELETE CASCADE,
+  callee     INTEGER NOT NULL REFERENCES code_symbols(id) ON DELETE CASCADE,
+  confidence REAL NOT NULL,
+  PRIMARY KEY (call, callee)
+) WITHOUT ROWID;
+CREATE INDEX code_edges_caller ON code_edges(caller);
+CREATE INDEX code_edges_callee ON code_edges(callee);
+"#;
+
+const PROJECT_FILES: &str = "(SELECT id FROM code_files WHERE project = ?1)";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexReport {
+    pub files: usize,
+    /// New or changed files read in this run.
+    pub updated: usize,
+    pub removed: usize,
+    /// Source files that are too large, not UTF-8 or not readable.
+    pub skipped: usize,
+    /// Files with syntax errors. What could be read from them is included.
+    pub partial: usize,
+    pub symbols: usize,
+    pub calls: usize,
+    /// Calls with at least one possible target in the project.
+    pub linked: usize,
+    pub ambiguous: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeSymbol {
+    /// Name with its enclosing scopes, such as `Store::open` or `Cart.add`.
+    pub name: String,
+    pub kind: String,
+    pub path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodeCall {
+    pub path: String,
+    pub line: usize,
+    /// `None` for code outside any definition.
+    pub caller: Option<String>,
+    /// The called name as written, without its path.
+    pub name: String,
+    /// Empty if nothing in the project fits. More than one means it is ambiguous.
+    pub targets: Vec<CodeSymbol>,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outline {
+    pub path: String,
+    /// The file has syntax errors, so symbols may be missing.
+    pub partial: bool,
+    pub symbols: Vec<CodeSymbol>,
+}
+
+const SYMBOL_COLUMNS: &str = "s.id, s.qualified, s.kind, f.path, s.start_line, s.end_line, s.signature";
+
+fn read_symbol(r: &Row) -> rusqlite::Result<(i64, CodeSymbol)> {
+    let symbol = CodeSymbol {
+        name: r.get(1)?,
+        kind: r.get(2)?,
+        path: r.get(3)?,
+        start_line: r.get(4)?,
+        end_line: r.get(5)?,
+        signature: r.get(6)?,
+    };
+    Ok((r.get(0)?, symbol))
+}
+
+impl Store {
+    /// Bring the index of a project up to date with its files.
+    pub fn index_workspace(&mut self, project: &str, root: &Path) -> Result<IndexReport> {
+        self.code_tables()?;
+        // The index can be rebuilt, so do not wait for the disk after every file.
+        let sync: i64 = self.conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let report = self.refresh(project, root);
+        self.conn.pragma_update(None, "synchronous", sync)?;
+        report
+    }
+
+    fn refresh(&mut self, project: &str, root: &Path) -> Result<IndexReport> {
+        let known: HashMap<String, String> = self
+            .conn
+            .prepare("SELECT path, hash FROM code_files WHERE project = ?1")?
+            .query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut report = IndexReport::default();
+        let mut seen = HashSet::new();
+        for (path, full) in source_files(root)? {
+            let (Some(lang), Some(text)) = (Lang::of(&path), read_source(&full)) else {
+                report.skipped += 1;
+                continue;
+            };
+            let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+            if known.get(&path) != Some(&hash) {
+                self.replace_file(project, &path, &hash, &extract::extract(&path, lang, &text))?;
+                report.updated += 1;
+            }
+            seen.insert(path);
+        }
+        for path in known.keys().filter(|p| !seen.contains(*p)) {
+            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            forget(&tx, project, path)?;
+            tx.commit()?;
+            report.removed += 1;
+        }
+        let mut named = Named::default();
+        while self.link_calls(project, &mut named)? {}
+        self.count(project, report)
+    }
+
+    /// Definitions called `name`. It can include scopes, modules or folders, as in
+    /// `Store::open`, `store.Store.open` or `open`.
+    pub fn code_symbols(&self, project: &str, name: &str) -> Result<Vec<CodeSymbol>> {
+        Ok(self.find(project, name)?.into_iter().map(|(_, s)| s).collect())
+    }
+
+    /// Names that contain `part`, for when a lookup finds nothing.
+    pub fn code_similar(&self, project: &str, part: &str, limit: usize) -> Result<Vec<String>> {
+        self.code_tables()?;
+        let part = query_path(part).pop().unwrap_or_default();
+        let sql = format!(
+            "SELECT DISTINCT qualified FROM code_symbols WHERE file IN {PROJECT_FILES} \
+             AND instr(lower(name), lower(?2)) > 0 ORDER BY length(name), qualified LIMIT ?3"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![project, part, limit as i64], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Calls that lead, or may lead, to a definition called `name`. Best matches first.
+    pub fn code_callers(&self, project: &str, name: &str) -> Result<Vec<CodeCall>> {
+        let mut ids = HashSet::new();
+        for (id, _) in self.find(project, name)? {
+            let mut stmt = self.conn.prepare_cached("SELECT call FROM code_edges WHERE callee = ?1")?;
+            for call in stmt.query_map([id], |r| r.get::<_, i64>(0))? {
+                ids.insert(call?);
+            }
+        }
+        let mut calls = ids.into_iter().map(|id| self.code_call(id)).collect::<Result<Vec<_>>>()?;
+        calls.sort_by(|a, b| {
+            b.confidence.total_cmp(&a.confidence).then_with(|| (&a.path, a.line).cmp(&(&b.path, b.line)))
+        });
+        Ok(calls)
+    }
+
+    /// Calls that use the last part of `name` but are not linked to any definition.
+    pub fn code_unlinked(&self, project: &str, name: &str) -> Result<usize> {
+        self.code_tables()?;
+        let sql = format!(
+            "SELECT COUNT(*) FROM code_calls WHERE linked = 1 AND name = ?2 AND file IN {PROJECT_FILES} \
+             AND NOT EXISTS (SELECT 1 FROM code_edges WHERE call = code_calls.id)"
+        );
+        let last = query_path(name).pop().unwrap_or_default();
+        Ok(self.conn.query_row(&sql, [project, &last], |r| r.get(0))?)
+    }
+
+    /// Calls made inside definitions called `name`, in source order.
+    pub fn code_callees(&self, project: &str, name: &str) -> Result<Vec<CodeCall>> {
+        let mut calls = Vec::new();
+        for (id, _) in self.find(project, name)? {
+            let mut stmt = self.conn.prepare_cached("SELECT id FROM code_calls WHERE caller = ?1 ORDER BY line, id")?;
+            for call in stmt.query_map([id], |r| r.get::<_, i64>(0))? {
+                calls.push(self.code_call(call?)?);
+            }
+        }
+        Ok(calls)
+    }
+
+    /// Everything defined in a file. The end of the path is enough if only one file has it.
+    pub fn code_outline(&self, project: &str, path: &str) -> Result<Outline> {
+        self.code_tables()?;
+        let wanted = path.trim().replace('\\', "/");
+        let wanted = wanted.trim_start_matches("./");
+        let mut stmt = self.conn.prepare("SELECT id, path, partial FROM code_files WHERE project = ?1 ORDER BY path")?;
+        let mut files = stmt
+            .query_map([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String, bool)>>>()?;
+        match files.iter().position(|f| f.1 == wanted) {
+            Some(i) => files = vec![files.swap_remove(i)],
+            None => files.retain(|f| !wanted.is_empty() && f.1.ends_with(&format!("/{wanted}"))),
+        }
+        let (id, path, partial) = match files.len() {
+            0 => return Err(MemoryError::NotFound(format!("indexed file {wanted}"))),
+            1 => files.remove(0),
+            _ => {
+                let all: Vec<String> = files.into_iter().take(5).map(|f| f.1).collect();
+                return Err(MemoryError::Invalid(format!("several files match: {}", all.join(", "))));
+            }
+        };
+        let sql = format!(
+            "SELECT {SYMBOL_COLUMNS} FROM code_symbols s JOIN code_files f ON f.id = s.file \
+             WHERE s.file = ?1 ORDER BY s.start_line, s.id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let symbols = stmt.query_map([id], |r| Ok(read_symbol(r)?.1))?.collect::<rusqlite::Result<_>>()?;
+        Ok(Outline { path, partial, symbols })
+    }
+
+    fn code_tables(&self) -> Result<()> {
+        let current = |c: &Connection| -> Result<bool> {
+            let v: Option<String> =
+                c.query_row("SELECT value FROM meta WHERE key = 'code_index'", [], |r| r.get(0)).optional()?;
+            Ok(v.as_deref() == Some(VERSION))
+        };
+        if current(&self.conn)? {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // Another process may have done it while we waited.
+        if !current(&tx)? {
+            tx.execute_batch(DROP)?;
+            tx.execute_batch(SCHEMA)?;
+            tx.execute("INSERT OR REPLACE INTO meta VALUES ('code_index', ?1)", [VERSION])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    fn find(&self, project: &str, name: &str) -> Result<Vec<(i64, CodeSymbol)>> {
+        self.code_tables()?;
+        let path = query_path(name);
+        let Some(last) = path.last() else { return Ok(vec![]) };
+        let path: Vec<String> = path.iter().map(|p| resolve::same_dash(p)).collect();
+        // Small models often get the case wrong, so ignore it if nothing matches exactly.
+        for collation in ["BINARY", "NOCASE"] {
+            let sql = format!(
+                "SELECT {SYMBOL_COLUMNS} FROM code_symbols s JOIN code_files f ON f.id = s.file \
+                 WHERE f.project = ?1 AND s.name = ?2 COLLATE {collation} ORDER BY f.path, s.start_line"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map([project, last.as_str()], read_symbol)?;
+            let mut found = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let lower = |p: &[String]| p.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
+            found.retain(|(id, s)| {
+                Target::new(*id, 0, &s.path, s.kind.clone(), false, &s.name).is_some_and(|t| match collation {
+                    "BINARY" => resolve::names(&path, &t.path),
+                    _ => resolve::names(&lower(&path), &lower(&t.path)),
+                })
+            });
+            if !found.is_empty() {
+                return Ok(found);
+            }
+        }
+        Ok(vec![])
+    }
+
+    fn code_call(&self, id: i64) -> Result<CodeCall> {
+        let mut call = self
+            .conn
+            .prepare_cached(
+                "SELECT f.path, c.line, s.qualified, c.name FROM code_calls c \
+                 JOIN code_files f ON f.id = c.file LEFT JOIN code_symbols s ON s.id = c.caller WHERE c.id = ?1",
+            )?
+            .query_row([id], |r| {
+                Ok(CodeCall {
+                    path: r.get(0)?,
+                    line: r.get(1)?,
+                    caller: r.get(2)?,
+                    name: r.get(3)?,
+                    targets: vec![],
+                    confidence: 0.0,
+                })
+            })?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {SYMBOL_COLUMNS}, e.confidence FROM code_edges e JOIN code_symbols s ON s.id = e.callee \
+             JOIN code_files f ON f.id = s.file WHERE e.call = ?1 ORDER BY f.path, s.start_line"
+        ))?;
+        for row in stmt.query_map([id], |r| Ok((read_symbol(r)?.1, r.get(7)?)))? {
+            let (symbol, confidence) = row?;
+            call.targets.push(symbol);
+            call.confidence = confidence;
+        }
+        Ok(call)
+    }
+
+    /// Swap in the new contents of one file, in one transaction.
+    fn replace_file(&mut self, project: &str, path: &str, hash: &str, parsed: &Parsed) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        forget(&tx, project, path)?;
+        tx.execute(
+            "INSERT INTO code_files (project, path, hash, partial) VALUES (?1, ?2, ?3, ?4)",
+            params![project, path, hash, parsed.partial],
+        )?;
+        let file = tx.last_insert_rowid();
+        let mut rows = HashMap::new();
+        for s in &parsed.symbols {
+            tx.prepare_cached(
+                "INSERT INTO code_symbols (file, name, qualified, kind, start_line, end_line, signature, local) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?
+            .execute(params![file, s.name, s.qualified, s.kind, s.start as i64, s.end as i64, scrub(&s.signature).0, s.local])?;
+            rows.insert(s.id, tx.last_insert_rowid());
+        }
+        for c in &parsed.calls {
+            let caller = c.caller.and_then(|id| rows.get(&id));
+            tx.prepare_cached(
+                "INSERT INTO code_calls (file, caller, form, name, path, line) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![file, caller, c.form as i64, c.path.last(), c.path.join("/"), c.line as i64])?;
+        }
+        let names: HashSet<&str> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        for name in names {
+            relink(&tx, project, name)?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Link one batch of waiting calls. Returns false when none are left.
+    fn link_calls(&mut self, project: &str, named: &mut Named) -> Result<bool> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut todo = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT c.id, c.caller, c.name, c.file, f.path, c.form, c.path, s.qualified FROM code_files f \
+                 JOIN code_calls c ON c.file = f.id LEFT JOIN code_symbols s ON s.id = c.caller \
+                 WHERE f.project = ?1 AND c.linked = 0 LIMIT ?2",
+            )?;
+            let mut rows = stmt.query(params![project, LINK_BATCH as i64])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let site = read_site(r)?;
+                todo.push((id, r.get::<_, Option<i64>>(1)?, r.get::<_, String>(2)?, site));
+            }
+        }
+        // Another process may have changed the definitions since the last batch.
+        let version: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if named.version != version {
+            *named = Named { version, targets: HashMap::new() };
+        }
+        for (id, caller, name, site) in &todo {
+            if !named.targets.contains_key(name) {
+                named.targets.insert(name.clone(), targets(&tx, project, name)?);
+            }
+            let (found, confidence) = site.as_ref().map_or((vec![], 0.0), |s| resolve::resolve(s, &named.targets[name]));
+            tx.prepare_cached("DELETE FROM code_edges WHERE call = ?1")?.execute([id])?;
+            for callee in found {
+                tx.prepare_cached("INSERT INTO code_edges VALUES (?1, ?2, ?3, ?4)")?
+                    .execute(params![id, caller, callee, confidence])?;
+            }
+            tx.prepare_cached("UPDATE code_calls SET linked = 1 WHERE id = ?1")?.execute([id])?;
+        }
+        tx.commit()?;
+        Ok(todo.len() == LINK_BATCH)
+    }
+
+    fn count(&self, project: &str, report: IndexReport) -> Result<IndexReport> {
+        let count = |sql: &str| -> Result<usize> {
+            Ok(self.conn.query_row(&sql.replace("$FILES", PROJECT_FILES), [project], |r| r.get(0))?)
+        };
+        // Links always point at a symbol of the same project.
+        let edges = "FROM code_edges WHERE callee IN (SELECT id FROM code_symbols WHERE file IN $FILES)";
+        Ok(IndexReport {
+            files: count("SELECT COUNT(*) FROM code_files WHERE project = ?1")?,
+            partial: count("SELECT COUNT(*) FROM code_files WHERE project = ?1 AND partial")?,
+            symbols: count("SELECT COUNT(*) FROM code_symbols WHERE file IN $FILES")?,
+            calls: count("SELECT COUNT(*) FROM code_calls WHERE file IN $FILES")?,
+            linked: count(&format!("SELECT COUNT(DISTINCT call) {edges}"))?,
+            ambiguous: count(&format!("SELECT COUNT(DISTINCT call) {edges} AND confidence <= {AMBIGUOUS}"))?,
+            ..report
+        })
+    }
+}
+
+/// Definitions by name, kept from one batch of calls to the next.
+#[derive(Default)]
+struct Named {
+    version: i64,
+    targets: HashMap<String, Vec<Target>>,
+}
+
+/// Mark calls to `name` so that they are linked again.
+fn relink(tx: &Transaction, project: &str, name: &str) -> Result<()> {
+    let sql = "UPDATE code_calls SET linked = 0 WHERE name = ?2 AND linked = 1 \
+               AND EXISTS (SELECT 1 FROM code_files f WHERE f.id = code_calls.file AND f.project = ?1)";
+    tx.prepare_cached(sql)?.execute([project, name])?;
+    Ok(())
+}
+
+/// Remove a file and everything that came from it.
+fn forget(tx: &Transaction, project: &str, path: &str) -> Result<()> {
+    let names = tx
+        .prepare_cached(
+            "SELECT DISTINCT s.name FROM code_symbols s JOIN code_files f ON f.id = s.file \
+             WHERE f.project = ?1 AND f.path = ?2",
+        )?
+        .query_map([project, path], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for name in names {
+        relink(tx, project, &name)?;
+    }
+    tx.execute("DELETE FROM code_files WHERE project = ?1 AND path = ?2", [project, path])?;
+    Ok(())
+}
+
+fn targets(tx: &Transaction, project: &str, name: &str) -> Result<Vec<Target>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT s.id, s.file, f.path, s.kind, s.local, s.qualified FROM code_symbols s \
+         JOIN code_files f ON f.id = s.file WHERE f.project = ?1 AND s.name = ?2",
+    )?;
+    let rows = stmt.query_map([project, name], |r| {
+        Ok(Target::new(r.get(0)?, r.get(1)?, &r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, &r.get::<_, String>(5)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().collect())
+}
+
+fn read_site(r: &Row) -> rusqlite::Result<Option<Site>> {
+    let file_path: String = r.get(4)?;
+    let form = match r.get::<_, i64>(5)? {
+        f if f == Form::Bare as i64 => Form::Bare,
+        f if f == Form::Path as i64 => Form::Path,
+        f if f == Form::Own as i64 => Form::Own,
+        f if f == Form::Method as i64 => Form::Method,
+        _ => Form::Macro,
+    };
+    let (path, scope) = (r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?.unwrap_or_default());
+    let file = r.get(3)?;
+    Ok(Lang::of(&file_path).map(|lang| Site {
+        file,
+        lang: lang.family(),
+        form,
+        path: path.split('/').map(resolve::same_dash).collect(),
+        scope: resolve::scope_parts(lang.family(), &scope),
+    }))
+}
+
+/// Split what the user or model typed, such as `crate::store::Store::open()`.
+fn query_path(name: &str) -> Vec<String> {
+    let name = name.split('(').next().unwrap_or_default();
+    let parts: Vec<&str> = name.split([':', '.', '/', '\\', ' ']).filter(|p| !p.is_empty()).collect();
+    let noise = |p: &str| matches!(p, "crate" | "self" | "super") || Lang::of(&format!(".{p}")).is_some();
+    let last = parts.len().saturating_sub(1);
+    let keep = parts.iter().enumerate().filter(|(i, p)| *i == last || !noise(p));
+    keep.map(|(_, p)| (*p).to_owned()).collect()
+}
+
+/// Source files as (path from the root, full path), sorted. Links are not followed.
+fn source_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut files = Vec::new();
+    let mut folders = vec![(String::new(), std::fs::read_dir(root)?)];
+    while let Some((base, entries)) = folders.pop() {
+        for e in entries.flatten() {
+            let (Ok(kind), Ok(name)) = (e.file_type(), e.file_name().into_string()) else { continue };
+            let path = format!("{base}{name}");
+            if kind.is_file() && Lang::of(&path).is_some() {
+                files.push((path, e.path()));
+            } else if kind.is_dir() && !SKIP_DIRS.contains(&name.as_str()) {
+                if let Ok(entries) = std::fs::read_dir(e.path()) {
+                    folders.push((format!("{path}/"), entries));
+                }
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn read_source(path: &Path) -> Option<String> {
+    if std::fs::metadata(path).ok()?.len() > MAX_FILE {
+        return None;
+    }
+    String::from_utf8(std::fs::read(path).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embed::HashEmbedder;
+
+    struct Project {
+        dir: tempfile::TempDir,
+        store: Store,
+    }
+
+    impl Project {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let store = Store::in_memory(&HashEmbedder::new(64)).unwrap();
+            let p = Self { dir: tempfile::tempdir().unwrap(), store };
+            files.iter().for_each(|(path, text)| p.write(path, text));
+            p
+        }
+
+        fn write(&self, path: &str, text: impl AsRef<[u8]>) {
+            let full = self.dir.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+
+        fn index(&mut self) -> IndexReport {
+            self.store.index_workspace("p", self.dir.path()).unwrap()
+        }
+
+        /// One line per definition: `kind name start-end`.
+        fn outline(&self, path: &str) -> Vec<String> {
+            let o = self.store.code_outline("p", path).unwrap();
+            o.symbols.iter().map(|s| format!("{} {} {}-{}", s.kind, s.name, s.start_line, s.end_line)).collect()
+        }
+
+        /// One line per call: `path:line caller confidence targets`.
+        fn callers(&self, name: &str) -> Vec<String> {
+            let show = |c: CodeCall| {
+                let targets: Vec<_> = c.targets.iter().map(|t| format!("{}:{}", t.path, t.name)).collect();
+                let caller = c.caller.unwrap_or("-".into());
+                format!("{}:{} {caller} {} {}", c.path, c.line, c.confidence, targets.join(" "))
+            };
+            self.store.code_callers("p", name).unwrap().into_iter().map(show).collect()
+        }
+
+        fn callees(&self, name: &str) -> Vec<(String, usize)> {
+            let calls = self.store.code_callees("p", name).unwrap();
+            calls.into_iter().map(|c| (c.name, c.targets.len())).collect()
+        }
+    }
+
+    #[test]
+    fn rust_scopes_methods_and_calls_inside_macros() {
+        let mut p = Project::new(&[
+            (
+                "src/store.rs",
+                "pub const LIMIT: usize = 3;\n\
+                 pub struct Store { n: usize }\n\
+                 impl Store {\n\
+                 \x20   pub fn open(\n        path: &str,\n    ) -> Self { helper(); Self::check(path); Store { n: 1 } }\n\
+                 \x20   fn check(p: &str) {}\n\
+                 \x20   fn size(&self) -> usize { self.n }\n\
+                 \x20   fn twice(&self) -> usize { assert!(self.size() > helper()); self.size() }\n\
+                 }\n\
+                 fn helper() -> usize {\n    fn inner() {}\n    inner();\n    1\n}\n\
+                 pub trait Shape { fn area(&self) -> f32; }\n\
+                 mod deep { pub mod er { pub enum Kind { A } } }\n\
+                 macro_rules! twice { ($e:expr) => { $e; helper() }; }\n",
+            ),
+            (
+                "src/main.rs",
+                "use store::{Store, self as st};\n\
+                 #[cfg(all(test))]\n\
+                 fn main() {\n    let s = Store::open(\"x\");\n    println!(\"{}\", st::Store::open(\"y\").n);\n    twice!(1);\n}\n",
+            ),
+        ]);
+        let r = p.index();
+        assert_eq!((r.files, r.updated, r.partial), (2, 2, 0));
+        assert_eq!(
+            p.outline("store.rs"),
+            [
+                "const LIMIT 1-1",
+                "struct Store 2-2",
+                "associated fn Store::open 4-6",
+                "associated fn Store::check 7-7",
+                "method Store::size 8-8",
+                "method Store::twice 9-9",
+                "function helper 11-15",
+                "function helper::inner 12-12",
+                "trait Shape 16-16",
+                "method Shape::area 16-16",
+                "module deep 17-17",
+                "module deep::er 17-17",
+                "enum deep::er::Kind 17-17",
+                "macro twice 18-18",
+            ]
+        );
+        let open = &p.store.code_symbols("p", "crate::store::Store::open()").unwrap()[0];
+        assert_eq!(open.signature, "pub fn open( path: &str, ) -> Self");
+        assert_eq!(p.store.code_symbols("p", "limit").unwrap()[0].signature, "pub const LIMIT: usize = 3");
+        assert_eq!(p.callers("open"), ["src/main.rs:4 main 0.8 src/store.rs:Store::open", "src/main.rs:5 main 0.8 src/store.rs:Store::open"]);
+        assert_eq!(p.callers("size"), ["src/store.rs:9 Store::twice 0.9 src/store.rs:Store::size"; 2]);
+        assert_eq!(p.callers("check"), ["src/store.rs:6 Store::open 0.9 src/store.rs:Store::check"]);
+        assert_eq!(p.callers("inner"), ["src/store.rs:13 helper 0.9 src/store.rs:helper::inner"]);
+        assert_eq!(p.callers("helper").len(), 3, "a function, a method and a macro");
+        assert_eq!(p.callees("main"), [("open", 1), ("println", 0), ("open", 1), ("twice", 1)].map(|(n, c)| (n.into(), c)));
+    }
+
+    #[test]
+    fn python_classes_imports_and_shadowed_names() {
+        let mut p = Project::new(&[
+            (
+                "pkg/cart.py",
+                "TAX = 0.2\n\n\nclass Cart(Base):\n    size = 1\n\n    @property\n    def total(self, rate: float = TAX) -> float:\n        def add(x):\n            return x\n        return add(self.count()) + tax()\n\n    async def count(self):\n        return len(self.rows)\n\n\ndef tax():\n    return 1\n",
+            ),
+            (
+                "pkg/app.py",
+                "from os.path import join\nfrom .cart import Cart as Basket, tax\nimport pkg.cart\n\n\ndef run(count, items):\n    b = Basket()\n    b.count()\n    count()\n    join('a', 'b')\n    pkg.cart.tax()\n    [tax(x) for tax in items]\n\n\nrun(tax(), [])\n",
+            ),
+            ("other/util.py", "def join(a, b):\n    pass\n"),
+        ]);
+        p.index();
+        assert_eq!(
+            p.outline("pkg/cart.py"),
+            [
+                "const TAX 1-1",
+                "class Cart 4-14",
+                "method Cart.total 8-11",
+                "function Cart.total.add 9-10",
+                "method Cart.count 13-14",
+                "function tax 17-18",
+            ]
+        );
+        let total = &p.store.code_symbols("p", "Cart.total").unwrap()[0];
+        assert_eq!(total.signature, "def total(self, rate: float = TAX) -> float");
+        assert_eq!(p.callers("Cart"), ["pkg/app.py:7 run 0.8 pkg/cart.py:Cart"]);
+        assert_eq!(p.callers("add"), ["pkg/cart.py:11 Cart.total 0.9 pkg/cart.py:Cart.total.add"]);
+        // The receiver of `b.count()` is not known. The parameter `count` is not the method.
+        assert_eq!(
+            p.callers("Cart.count"),
+            ["pkg/cart.py:11 Cart.total 0.9 pkg/cart.py:Cart.count", "pkg/app.py:8 run 0.5 pkg/cart.py:Cart.count"]
+        );
+        assert_eq!(
+            p.callers("tax"),
+            [
+                "pkg/cart.py:11 Cart.total 0.9 pkg/cart.py:tax",
+                "pkg/app.py:11 run 0.8 pkg/cart.py:tax",
+                "pkg/app.py:15 - 0.8 pkg/cart.py:tax",
+            ]
+        );
+        assert!(p.callers("join").is_empty(), "join comes from os.path");
+        assert_eq!(p.store.code_unlinked("p", "join").unwrap(), 1);
+    }
+
+    #[test]
+    fn javascript_functions_objects_and_modules() {
+        let mut p = Project::new(&[
+            (
+                "lib/api.js",
+                "const { load } = require('./load');\nexport const get = async (url) => {\n  return load(url);\n};\nexport const client = {\n  send(x) { return get(x); },\n  stop: function () { this.send(1); },\n};\nfunction Old() {}\nOld.prototype.run = function () {};\nexport default class Page extends Base {\n  #tick = () => 1;\n  static make() { return new Page(); }\n  render() { const draw = () => {}; draw(); super.render(); return <Page a={get(1)}/>; }\n}\n",
+            ),
+            ("lib/load.js", "exports.load = function (u) { function load() {} return fetch(u); };\n"),
+            ("other/load.js", "export function load() {}\n"),
+            ("main.mjs", "import Page, { client as c, get } from './lib/api.js';\nimport * as api from './lib/api.js';\nc.send();\napi.get();\nPage.make();\nJSON.stop();\n"),
+        ]);
+        assert_eq!(p.index().partial, 0);
+        assert_eq!(
+            p.outline("lib/api.js"),
+            [
+                "function get 2-4",
+                "const client 5-8",
+                "method client.send 6-6",
+                "method client.stop 7-7",
+                "function Old 9-9",
+                "method Old.run 10-10",
+                "class Page 11-15",
+                "method Page.#tick 12-12",
+                "method Page.make 13-13",
+                "method Page.render 14-14",
+                "function Page.render.draw 14-14",
+            ]
+        );
+        assert_eq!(p.callers("lib/load.js/load"), ["lib/api.js:3 get 0.8 lib/load.js:load"]);
+        assert_eq!(p.callers("send"), ["lib/api.js:7 client.stop 0.9 lib/api.js:client.send", "main.mjs:3 - 0.8 lib/api.js:client.send"]);
+        assert_eq!(p.callers("get").len(), 3);
+        assert_eq!(p.callers("Page").len(), 2, "new Page() and <Page/>");
+        assert_eq!(p.callers("make"), ["main.mjs:5 - 0.8 lib/api.js:Page.make"]);
+        assert_eq!(p.callers("draw").len(), 1);
+        assert!(p.callers("stop").is_empty());
+    }
+
+    #[test]
+    fn typescript_types_overloads_and_tsx() {
+        let mut p = Project::new(&[
+            (
+                "src/shape.ts",
+                "export interface Shape { area(): number; name: string }\nexport type Id = string | number;\nexport enum Color { Red }\nexport function make(a: string): Shape;\nexport function make(a: number): Shape;\nexport function make(a: any): Shape { return build<Shape>(a); }\nabstract class Box<T> implements Shape {\n  private scale = (n: number) => n;\n  abstract area(): number;\n  grow(by: number): void { this.scale(by); this.area(); }\n}\nnamespace geo { export const unit = 1; export function build<T>(a: T) {} }\n",
+            ),
+            ("src/view.tsx", "import { make } from '@/shape';\nexport const View = ({ id }: { id: number }) => <div onClick={() => make(id)}><Icon/></div>;\nfunction Icon() { return null; }\n"),
+        ]);
+        assert_eq!(p.index().partial, 0);
+        assert_eq!(
+            p.outline("shape.ts"),
+            [
+                "interface Shape 1-1",
+                "method Shape.area 1-1",
+                "type Id 2-2",
+                "enum Color 3-3",
+                "function make 6-6",
+                "class Box 7-11",
+                "method Box.scale 8-8",
+                "method Box.area 9-9",
+                "method Box.grow 10-10",
+                "module geo 12-12",
+                "const geo.unit 12-12",
+                "function geo.build 12-12",
+            ]
+        );
+        assert_eq!(p.callers("make"), ["src/view.tsx:2 View 0.8 src/shape.ts:make"]);
+        assert_eq!(p.callers("Icon"), ["src/view.tsx:2 View 0.9 src/view.tsx:Icon"]);
+        assert_eq!(p.callers("Box.area"), ["src/shape.ts:10 Box.grow 0.9 src/shape.ts:Box.area"]);
+        assert_eq!(p.callers("build"), ["src/shape.ts:6 make 0.5 src/shape.ts:geo.build"], "not in scope there");
+    }
+
+    #[test]
+    fn unclear_calls_keep_every_target_and_outside_names_get_none() {
+        let mut p = Project::new(&[
+            ("a.rs", "pub struct A;\nimpl A { pub fn new() -> A { A }\n pub fn run(&self) {} }\n"),
+            ("b.rs", "pub struct B;\nimpl B { pub fn new() -> B { B }\n pub fn run(&self) {} }\npub fn read() {}\n"),
+            (
+                "c.rs",
+                "use std::fs::read;\nfn go(x: &A, f: fn()) {\n    x.run();\n    let v = Vec::new();\n    B::new();\n    read(\"p\");\n    std::fs::read(\"p\");\n    let run = || 1;\n    run();\n    f();\n    v.len();\n}\nfn f() {}\n",
+            ),
+            ("d.py", "def read():\n    pass\n"),
+        ]);
+        let r = p.index();
+        assert_eq!(p.callers("A::run"), ["c.rs:3 go 0.2 a.rs:A::run b.rs:B::run"]);
+        assert_eq!(p.callers("new"), ["c.rs:5 go 0.8 b.rs:B::new"], "Vec::new is not ours");
+        assert!(p.callers("read").is_empty(), "both are std::fs::read");
+        assert!(p.callers("f").is_empty(), "f is a parameter");
+        assert_eq!((r.calls, r.linked, r.ambiguous), (6, 2, 1));
+        assert_eq!(p.store.code_similar("p", "ru", 9).unwrap(), ["A::run", "B::run"]);
+    }
+
+    #[test]
+    fn updates_follow_content_and_relink_unchanged_callers() {
+        let mut p = Project::new(&[
+            ("a.py", "from b import go\n\ndef main():\n    go()\n"),
+            ("b.py", "def go():\n    pass\n"),
+        ]);
+        assert_eq!(p.index().updated, 2);
+        assert_eq!(p.callers("go"), ["a.py:4 main 0.8 b.py:go"]);
+        p.write("b.py", "def go():\n    pass\n");
+        assert_eq!(p.index().updated, 0, "same content");
+
+        p.write("b.py", "X = 1\n\ndef gone():\n    pass\n");
+        let r = p.index();
+        assert_eq!((r.updated, r.linked), (1, 0));
+        assert!(p.store.code_symbols("p", "go").unwrap().is_empty());
+        p.write("b.py", "X = 1\n\n\ndef go():\n    pass\n");
+        p.index();
+        assert_eq!(p.callers("go"), ["a.py:4 main 0.8 b.py:go"], "a.py was not read again");
+
+        std::fs::remove_file(p.dir.path().join("b.py")).unwrap();
+        let r = p.index();
+        assert_eq!((r.files, r.removed, r.symbols, r.linked), (1, 1, 1, 0));
+        assert!(p.store.code_outline("p", "b.py").is_err());
+        p.write("sub/b.py", "def go():\n    pass\n");
+        assert_eq!(p.index().linked, 1, "a new file can answer an old call");
+    }
+
+    #[test]
+    fn broken_and_unwanted_files_do_not_stop_the_run() {
+        let mut p = Project::new(&[
+            ("good.rs", "fn good() {}\n"),
+            ("bad.rs", "fn before() {}\nfn broken( {{{ let = ;\nstruct Late;\n"),
+            ("node_modules/x.js", "function hidden() {}"),
+            ("sub/target/y.rs", "fn hidden() {}"),
+            ("notes.txt", "fn hidden() {}"),
+        ]);
+        p.write("latin.py", b"def caf\xe9(): pass");
+        p.write("big.js", format!("function big() {{}}\n//{}", "x".repeat(1 << 20)));
+        p.write("deep.js", "(".repeat(100_000) + "f(");
+        p.write("deep.rs", "mod a { fn f() { f(|| ".repeat(5_000));
+        p.write("empty.ts", "");
+        let r = p.index();
+        assert_eq!((r.files, r.skipped, r.partial), (5, 2, 3));
+        assert!(p.store.code_symbols("p", "hidden").unwrap().is_empty());
+        assert_eq!(p.store.code_symbols("p", "good").unwrap().len(), 1);
+        let bad = p.store.code_outline("p", "bad.rs").unwrap();
+        assert!(bad.partial && bad.symbols[0].name == "before", "{bad:?}");
+        p.write("good.rs", b"\xff\xfe");
+        assert!(p.index().files == 4 && p.store.code_symbols("p", "good").unwrap().is_empty());
+        assert!(p.store.index_workspace("p", &p.dir.path().join("missing")).is_err());
+        assert_eq!(p.index().files, 4, "a missing folder must not empty the index");
+    }
+
+    #[test]
+    fn more_calls_than_one_batch_are_all_linked() {
+        let many = format!("fn f() {{\n{}}}\nfn g() {{}}\n", "g();\n".repeat(LINK_BATCH + 9));
+        let mut p = Project::new(&[("a.rs", &many)]);
+        assert_eq!(p.index().linked, LINK_BATCH + 9);
+        p.write("a.rs", many.replace("fn g", "fn h"));
+        assert_eq!(p.index().linked, 0);
+    }
+
+    #[test]
+    fn projects_are_separate_and_an_old_index_is_rebuilt() {
+        let mut p = Project::new(&[("a.rs", "const KEY: &str = \"sk-aaaaaaaaaaaaaaaaaaaaaaaa\";\nfn one() { one() }\n")]);
+        p.index();
+        let key = &p.store.code_symbols("p", "KEY").unwrap()[0];
+        assert!(key.signature.contains("[REDACTED]"), "{key:?}");
+        assert!(p.store.code_symbols("q", "one").unwrap().is_empty());
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(p.store.index_workspace("q", empty.path()).unwrap(), IndexReport::default());
+        assert_eq!(p.callers("one").len(), 1);
+        p.store.conn.execute("UPDATE meta SET value = '0' WHERE key = 'code_index'", []).unwrap();
+        assert!(p.store.code_symbols("p", "one").unwrap().is_empty());
+        assert_eq!(p.index().updated, 1);
+    }
+}

@@ -50,12 +50,15 @@ pub fn specs() -> Vec<ToolSpec> {
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Files this note depends on"}}), &["content", "kind"]),
         spec(8, "restore_turn", "Get back the exact text of output that was folded.",
             json!({"turn": int("Turn number from the folded marker")}), &["turn"]),
+        spec(9, "code_query", "Look up code in an index instead of reading whole files: where a symbol is defined, who calls it, what it calls, or the outline of a file.",
+            json!({"kind": {"type": "string", "enum": ["symbol", "callers", "callees", "outline"]},
+                "name": text("Symbol such as open or Store::open. For outline, a file path")}), &["kind", "name"]),
     ]
 }
 
 /// The argument that says what a call acted on.
 pub fn target(args: &Value) -> Option<String> {
-    ["path", "command", "text", "query"]
+    ["path", "command", "text", "query", "name"]
         .iter()
         .find_map(|k| args[*k].as_str())
         .map(|s| s.chars().take(120).collect())

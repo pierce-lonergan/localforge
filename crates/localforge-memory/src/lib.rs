@@ -5,10 +5,12 @@
 //! * [`prefix`]: Tier 0, a byte-stable prompt prefix that keeps the KV cache warm.
 //! * [`context`]: Tier 1, an append-only working context with batched, reversible folding.
 //! * [`store`] and [`recall`]: Tier 2, atoms in one SQLite file with hybrid retrieval.
+//! * [`code`]: Tier 2, an index of definitions and the calls between them.
 //! * [`store`]: Tier 3, an append-only ledger of every turn.
 //!
 //! Tier 4 (offline consolidation) is not implemented yet.
 
+pub mod code;
 pub mod context;
 pub mod embed;
 mod error;
