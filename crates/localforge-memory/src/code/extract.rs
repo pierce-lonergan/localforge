@@ -639,6 +639,12 @@ impl<'s> Walk<'s> {
                     self.define(n, depth, name, "const", Place::Code, cut);
                 }
             }
+            // `@cached` calls `cached`. With arguments it holds a normal call.
+            "decorator" => {
+                if let Some(f) = n.named_child(0).filter(|f| f.kind() != "call") {
+                    self.dotted_call(f, "attribute");
+                }
+            }
             "lambda" => self.open(depth, Place::Code),
             "list_comprehension" | "set_comprehension" | "dictionary_comprehension" | "generator_expression" => {
                 self.open(depth, Place::Code);
@@ -770,6 +776,11 @@ impl<'s> Walk<'s> {
             }
             "new_expression" => {
                 if let Some(f) = n.child_by_field_name("constructor") {
+                    self.dotted_call(f, "property");
+                }
+            }
+            "decorator" => {
+                if let Some(f) = n.named_child(0).filter(|f| f.kind() != "call_expression") {
                     self.dotted_call(f, "property");
                 }
             }

@@ -49,6 +49,9 @@ fn callers(store: &Store, project: &str, name: &str) -> Result<String> {
     }));
     let rest = store.code_unlinked(project, name)?;
     let mut text = cap(lines);
+    if calls.is_empty() {
+        text += "\n[only direct calls are counted, so it may still be used as a value, such as a callback; use search to find out]";
+    }
     if rest > 0 {
         text += &format!("\n[{rest} more call(s) use this name but point outside the project or could not be linked]");
     }
@@ -204,6 +207,13 @@ mod tests {
         );
         let bad = ask(FILES, "outline", "./bad.py").unwrap();
         assert!(bad.starts_with("[bad.py]\n[this file has syntax errors") && bad.contains("1-2 function ok"), "{bad}");
+    }
+
+    #[test]
+    fn no_calls_does_not_sound_like_no_use() {
+        let text = ask(&[("a.py", "def work(x):\n    pass\n\npool.submit(work)\n")], "callers", "work").unwrap();
+        assert!(text.starts_with("[0 call(s) to work a.py:1]\n[only direct calls") && text.contains("use search"), "{text}");
+        assert!(!ask(FILES, "callers", "step").unwrap().contains("use search"));
     }
 
     #[test]

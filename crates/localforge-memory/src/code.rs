@@ -1020,6 +1020,19 @@ mod tests {
     }
 
     #[test]
+    fn decorators_are_calls() {
+        let mut p = Project::new(&[
+            ("a.py", "def cached(f):\n    return f\n\n@cached\ndef one():\n    pass\n\n@cached(size=1)\ndef two():\n    pass\n"),
+            ("b.py", "import a\n\n@a.cached\ndef three():\n    pass\n"),
+            ("c.ts", "function Input(t: any) {}\nclass Page {\n  @Input name = 1;\n  @Input() size = 2;\n}\n"),
+        ]);
+        p.index();
+        let cached = |at: &str| format!("{at} a.py:cached");
+        assert_eq!(p.callers("cached"), ["a.py:4 - 0.9", "a.py:8 - 0.9", "b.py:3 - 0.8"].map(cached));
+        assert_eq!(p.callers("Input"), ["c.ts:3 Page 0.9 c.ts:Input", "c.ts:4 Page 0.9 c.ts:Input"]);
+    }
+
+    #[test]
     fn updates_follow_content_and_relink_unchanged_callers() {
         let mut p = Project::new(&[
             ("a.py", "from b import go\n\ndef main():\n    go()\n"),
