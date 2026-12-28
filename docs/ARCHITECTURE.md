@@ -60,10 +60,10 @@ The project started from a longer design study. The code departs from it where t
 
 | Design study | Here | Why |
 | :--- | :--- | :--- |
-| Cone distance decides if a note is redundant | The words have to match as well | Vectors barely separate "port 8080" from "port 9090", or "do" from "do not" |
+| Cone distance decides if a note is redundant | Only the words decide | Vectors barely separate "port 8080" from "port 9090", or "do" from "do not" |
 | Greedy packing is within `1 - 1/e` of optimal | Bound stated as `(1 - 1/e) / 2`, and the best single note is checked too | The stronger bound does not hold for greedy choice under a token budget |
 | `sqlite-vec` for vector search | Plain scan in Rust | `sqlite-vec` also scans every row, and this avoids unsafe extension loading |
-| Threshold of 0.32 described as calibrated | Same default, marked as uncalibrated | It was tuned on synthetic vectors, not on an embedding model |
+| Threshold of 0.32 described as calibrated | Not used | It was tuned on synthetic vectors, not on an embedding model |
 | Speedups of 30 to 51% | Not claimed | They came from simulations. See [measured results](results/cache-reuse.md) |
 
 ## Security limits

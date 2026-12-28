@@ -1,7 +1,7 @@
 //! Tier 2 retrieval: staleness check, keyword + vector search, redundancy gate, packing.
 
 use crate::embed::{EmbedKind, Embedder, is_common};
-use crate::geometry::{PackItem, cone_distance, dot, pack};
+use crate::geometry::{PackItem, dot, pack};
 use crate::store::{ATOM_COLUMNS, Anchor, Atom, RawAtom, Scope, Store, Trust};
 use crate::Result;
 use rusqlite::params_from_iter;
@@ -17,9 +17,6 @@ pub struct RecallOptions {
     pub candidates: usize,
     /// Weight of relevance against diversity, from 0 to 1.
     pub lambda: f32,
-    /// Below this distance a note counts as already covered. The value comes from
-    /// synthetic data and has not been calibrated on a real embedding model.
-    pub cone_threshold: f32,
     /// A candidate with no keyword match must be at least this similar to the query.
     pub min_cosine: f32,
 }
@@ -30,7 +27,6 @@ impl Default for RecallOptions {
             token_budget: DEFAULT_BUDGET,
             candidates: 40,
             lambda: 0.7,
-            cone_threshold: 0.32,
             min_cosine: 0.25,
         }
     }
@@ -39,14 +35,13 @@ impl Default for RecallOptions {
 /// A memory the model can already see.
 #[derive(Debug, Clone)]
 pub struct InContext {
-    pub embedding: Vec<f32>,
     pub content: String,
     pub trust: Trust,
 }
 
 impl From<&Atom> for InContext {
     fn from(a: &Atom) -> Self {
-        Self { embedding: a.embedding.clone(), content: a.content.clone(), trust: a.trust }
+        Self { content: a.content.clone(), trust: a.trust }
     }
 }
 
@@ -119,13 +114,10 @@ impl Store {
         let mut admit = |chosen: &[usize], i: usize| {
             let covered = active
                 .iter()
-                .map(|c| (c.embedding.as_slice(), c.content.as_str(), c.trust))
-                .chain(chosen.iter().map(|&j| {
-                    let a = fresh[j].0;
-                    (a.embedding.as_slice(), a.content.as_str(), a.trust)
-                }))
-                .any(|(v, text, trust)| {
-                    trust >= fresh[i].0.trust && is_covered(fresh[i].0, v, text, opts.cone_threshold)
+                .map(|c| (c.content.as_str(), c.trust))
+                .chain(chosen.iter().map(|&j| (fresh[j].0.content.as_str(), fresh[j].0.trust)))
+                .any(|(text, trust)| {
+                    trust >= fresh[i].0.trust && words(&fresh[i].0.content).eq(words(text))
                 });
             if covered {
                 redundant.insert(i);
@@ -176,13 +168,9 @@ impl Store {
     }
 }
 
-/// Redundant means close in meaning and the same words in the same order. Embeddings barely
-/// separate "enabled" from "disabled" or "do" from "do not", so any other word keeps the note.
-fn is_covered(atom: &Atom, seen: &[f32], text: &str, threshold: f32) -> bool {
-    cone_distance(&atom.embedding, &[seen]).distance < threshold
-        && words(&atom.content).eq(words(text))
-}
-
+/// Two notes are copies when these are equal. Embeddings barely separate "enabled" from
+/// "disabled" or "do" from "do not", so any other word keeps the note.
+///
 /// Only the end of a word loses punctuation, because `.env` and `!fresh` differ from `env`
 /// and `fresh`.
 fn words(text: &str) -> impl Iterator<Item = String> {

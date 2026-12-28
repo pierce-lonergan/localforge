@@ -2,6 +2,7 @@
 //!
 //! * [`cone_distance`]: how far a vector is from the cone spanned by vectors already in
 //!   context. Near zero means the new note is a blend of notes the model can already see.
+//!   Recall compares words instead, because such a blend can still say something new.
 //! * [`Probes`] and [`WidthState`]: a Monte Carlo estimate of the mean width of a set,
 //!   used as a diversity score with diminishing returns.
 //! * [`pack`]: budgeted selection that mixes relevance with that diversity score.
