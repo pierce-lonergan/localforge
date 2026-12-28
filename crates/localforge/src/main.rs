@@ -338,7 +338,7 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
             let scopes = store.scopes_for(&project)?;
             let r = store.recall(&query, &scopes, &[], &root, &embedder, &RecallOptions::default())?;
             for a in &r.selected {
-                println!("{}  {:?}, {:?}, {} tokens\n  {}", &a.id[..8], a.kind, a.trust, a.tokens, safe(&a.content));
+                println!("{}  {:?}, {:?}, {} tokens\n  {}", &a.id[..8], a.kind, a.trust, a.tokens, safe(&a.content).replace('\n', "\n  | "));
             }
             println!("{} selected, {} stale, {} redundant", r.selected.len(), r.stale.len(), r.redundant);
         }
