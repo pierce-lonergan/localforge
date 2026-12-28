@@ -25,6 +25,9 @@ pub const NAME_ONLY: f64 = 0.5;
 pub const AMBIGUOUS: f64 = 0.2;
 
 const MAX_FILE: u64 = 1 << 20;
+/// The parser stops the whole program when it gets no memory. For TypeScript that cannot be
+/// parsed it uses about 1400 bytes per byte of source, for other languages far less.
+const MAX_TYPESCRIPT: u64 = 256 << 10;
 const SKIP_DIRS: &[&str] = &[".git", ".localforge", "target", "node_modules", "dist", ".venv"];
 /// Calls linked per transaction, so other users of the database get a turn.
 const LINK_BATCH: usize = 5_000;
@@ -176,7 +179,8 @@ impl Store {
         let mut seen = HashSet::new();
         let found = source_files(root)?;
         for (path, full) in found.files {
-            let (Some(lang), Some(text)) = (Lang::of(&path), read_source(&full)) else {
+            let limit = |l: Lang| if matches!(l, Lang::TypeScript | Lang::Tsx) { MAX_TYPESCRIPT } else { MAX_FILE };
+            let Some((lang, text)) = Lang::of(&path).and_then(|l| Some((l, read_source(&full, limit(l))?))) else {
                 report.skipped += 1;
                 continue;
             };
@@ -628,7 +632,7 @@ fn source_files(root: &Path) -> Result<Found> {
             if kind.is_file() && Lang::of(&path).is_some() {
                 found.files.push((path, e.path()));
             } else if kind.is_file() && name == "Cargo.toml" {
-                found.crates.extend(read_source(&e.path()).and_then(|t| read_crate(&base, &t)));
+                found.crates.extend(read_source(&e.path(), MAX_FILE).and_then(|t| read_crate(&base, &t)));
             } else if kind.is_dir() && !SKIP_DIRS.contains(&name.as_str()) {
                 if let Ok(entries) = std::fs::read_dir(e.path()) {
                     folders.push((format!("{path}/"), entries));
@@ -640,8 +644,8 @@ fn source_files(root: &Path) -> Result<Found> {
     Ok(found)
 }
 
-fn read_source(path: &Path) -> Option<String> {
-    if std::fs::metadata(path).ok()?.len() > MAX_FILE {
+fn read_source(path: &Path, limit: u64) -> Option<String> {
+    if std::fs::metadata(path).ok()?.len() > limit {
         return None;
     }
     String::from_utf8(std::fs::read(path).ok()?).ok()
@@ -1116,19 +1120,21 @@ mod tests {
         ]);
         p.write("latin.py", b"def caf\xe9(): pass");
         p.write("big.js", format!("function big() {{}}\n//{}", "x".repeat(1 << 20)));
+        p.write("big.ts", format!("function big() {{}}\n//{}", "x".repeat(256 << 10)));
+        p.write("large.js", format!("function large() {{}}\n//{}", "x".repeat(256 << 10)));
         p.write("deep.js", "(".repeat(100_000) + "f(");
         p.write("deep.rs", "mod a { fn f() { f(|| ".repeat(5_000));
         p.write("empty.ts", "");
         let r = p.index();
-        assert_eq!((r.files, r.skipped, r.partial), (5, 2, 3));
+        assert_eq!((r.files, r.skipped, r.partial), (6, 3, 3));
         assert!(p.store.code_symbols("p", "hidden").unwrap().is_empty());
         assert_eq!(p.store.code_symbols("p", "good").unwrap().len(), 1);
         let bad = p.store.code_outline("p", "bad.rs").unwrap();
         assert!(bad.partial && bad.symbols[0].name == "before", "{bad:?}");
         p.write("good.rs", b"\xff\xfe");
-        assert!(p.index().files == 4 && p.store.code_symbols("p", "good").unwrap().is_empty());
+        assert!(p.index().files == 5 && p.store.code_symbols("p", "good").unwrap().is_empty());
         assert!(p.store.index_workspace("p", &p.dir.path().join("missing")).is_err());
-        assert_eq!(p.index().files, 4, "a missing folder must not empty the index");
+        assert_eq!(p.index().files, 5, "a missing folder must not empty the index");
     }
 
     #[test]
