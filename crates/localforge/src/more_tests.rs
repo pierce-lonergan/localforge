@@ -283,6 +283,22 @@ fn listings_skip_build_folders_and_reads_are_capped() {
 }
 
 #[test]
+fn a_search_without_matches_says_what_it_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/target")).unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join("src/a.txt"), "x").unwrap();
+    let mut t = tools(dir.path());
+    let mut find = |path: &str| t.run("search", &json!({"text": "word", "path": path})).unwrap().unwrap();
+    assert_eq!(find("src/a.txt"), "[no matches]");
+    std::fs::write(dir.path().join("src/target/x86.rs"), "word").unwrap();
+    std::fs::write(dir.path().join("src/latin1.txt"), b"word caf\xe9").unwrap();
+    let all = find(".");
+    assert!(all.starts_with("[no matches") && all.contains("src/target") && all.contains("1 file") && !all.contains(".git"), "{all}");
+    assert!(find("src/latin1.txt").contains("1 file"), "a file named by the model could not be read");
+}
+
+#[test]
 fn bench_reports_the_share_served_from_cache() {
     let mut reply = says("x");
     reply["usage"] = json!({"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 75}});

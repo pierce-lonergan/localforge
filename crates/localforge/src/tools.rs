@@ -225,7 +225,7 @@ impl Tools {
         let needle = arg(args, "text")?.to_lowercase();
         ensure!(!needle.trim().is_empty(), "text is empty");
         let start = self.resolve(args["path"].as_str().unwrap_or("."), false)?;
-        let mut hits = Vec::new();
+        let (mut hits, mut skipped, mut unread) = (Vec::new(), Vec::new(), 0);
         let mut scan = |rel: &str, path: &Path| {
             if let Ok(text) = read_text(path) {
                 for (i, line) in text.lines().enumerate() {
@@ -241,13 +241,27 @@ impl Tools {
                         }
                     }
                 }
+            } else {
+                unread += 1;
             }
             true
         };
         if start.is_file() {
             scan(&self.relative(&start), &start);
         } else {
-            self.walk(&start, &mut scan)?;
+            self.walk_noting(&start, &mut scan, &mut skipped)?;
+        }
+        if hits.is_empty() && (unread > 0 || !skipped.is_empty()) {
+            // "No matches" alone would read as "this is used nowhere".
+            let more = skipped.len().saturating_sub(5);
+            skipped.truncate(5);
+            if more > 0 {
+                skipped.push(format!("{more} more folder(s)"));
+            }
+            if unread > 0 {
+                skipped.push(format!("{unread} file(s) that are too large or not UTF-8 text"));
+            }
+            return Ok(format!("[no matches. Not searched: {}]", skipped.join(", ")));
         }
         if hits.len() > MAX_HITS {
             hits[MAX_HITS] = format!("[stopped at {MAX_HITS} matches; pass a folder or file in 'path' to see more]");
@@ -261,15 +275,26 @@ impl Tools {
 
     /// Visit files in name order until `f` returns false. Links are not followed.
     fn walk(&self, dir: &Path, f: &mut dyn FnMut(&str, &Path) -> bool) -> Result<bool> {
+        self.walk_noting(dir, f, &mut Vec::new())
+    }
+
+    /// The same, and collect the build folders that are left out. Their names are common
+    /// enough that one can hold source code.
+    fn walk_noting(&self, dir: &Path, f: &mut dyn FnMut(&str, &Path) -> bool, skipped: &mut Vec<String>) -> Result<bool> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let Ok(kind) = e.file_type() else { continue };
             let path = e.path();
             if kind.is_dir() {
-                let skip = SKIP_DIRS.iter().any(|d| e.file_name() == *d);
+                if let Some(name) = SKIP_DIRS.iter().find(|d| e.file_name() == **d) {
+                    if !name.starts_with('.') {
+                        skipped.push(self.relative(&path));
+                    }
+                    continue;
+                }
                 // A folder we may not read must not hide the rest.
-                if !skip && !self.walk(&path, f).unwrap_or(true) {
+                if !self.walk_noting(&path, f, skipped).unwrap_or(true) {
                     return Ok(false);
                 }
             } else if kind.is_file() && !f(&self.relative(&path), &path) {
