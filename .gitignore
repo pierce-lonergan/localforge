@@ -1,0 +1,4 @@
+/target
+.localforge/
+*.gguf
+*.log

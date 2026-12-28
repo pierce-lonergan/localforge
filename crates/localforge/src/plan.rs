@@ -1,0 +1,248 @@
+//! Works out how much of a model fits on the GPU and which server flags to use.
+
+use crate::gguf::Gguf;
+use anyhow::{Context, Result, ensure};
+use std::process::Command;
+
+const MIB: u64 = 1 << 20;
+/// Allowance for the server's compute buffers.
+const COMPUTE: u64 = 700 * MIB;
+/// Left free so the desktop does not push the model out of VRAM.
+const HEADROOM: u64 = 512 * MIB;
+
+/// A model the project has looked into. Numbers come from the publishers' pages.
+#[derive(Debug)]
+pub struct Known {
+    pub name: &'static str,
+    pub license: &'static str,
+    pub download: &'static str,
+    pub engine: &'static str,
+    pub note: &'static str,
+}
+
+pub const KNOWN: &[Known] = &[
+    Known {
+        name: "muse-glimmer-1.5",
+        license: "Apache-2.0",
+        download: "15.7 GB (hf.co/meta-models/Muse-Glimmer-1.5-30B-GGUF, Q4_K)",
+        engine: "llama-server",
+        note: "Default target. 30B dense, so a 12 GB card has to keep some layers on the CPU.",
+    },
+    Known {
+        name: "edge0-145b",
+        license: "Edge0 Community 1.0 + Qwen Community 1.0",
+        download: "106 GB (hf.co/Edge0/Edge0-145B-q3k)",
+        engine: "edge0-infer, used through --url http://127.0.0.1:8000",
+        note: "Optional. Both licenses require separate permission for a commercial coding assistant.",
+    },
+];
+
+#[derive(Debug, Clone)]
+pub struct Shape {
+    pub block_bytes: Vec<u64>,
+    pub other_bytes: u64,
+    /// KV cache bytes per token for each layer, at q8_0.
+    pub kv_per_token: Vec<f64>,
+    /// `(window, n)`: every n-th layer sees everything, the others only `window` tokens.
+    pub sliding: Option<(u64, usize)>,
+    /// The cache cannot be rewound freely, so the server needs checkpoints.
+    pub needs_checkpoints: bool,
+    pub max_ctx: u64,
+}
+
+const Q8_BYTES: f64 = 34.0 / 32.0;
+
+impl Shape {
+    pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        let layers = g.int("block_count").context("no block_count in the model")? as usize;
+        ensure!(layers > 0 && g.block_bytes.len() >= layers, "layer count does not match tensors");
+        let heads = g
+            .per_layer("attention.head_count", layers)
+            .context("no attention.head_count in the model")?;
+        let kv = g.per_layer("attention.head_count_kv", layers).unwrap_or_else(|| heads.clone());
+        let width = g.int("embedding_length").unwrap_or(0);
+        let default = width / heads.iter().copied().max().unwrap_or(1).max(1);
+        let k = g.int("attention.key_length").unwrap_or(default);
+        let v = g.int("attention.value_length").unwrap_or(default);
+        Ok(Self {
+            block_bytes: g.block_bytes.clone(),
+            other_bytes: g.other_bytes,
+            kv_per_token: (0..g.block_bytes.len())
+                .map(|i| kv.get(i).map_or(0.0, |h| (h * (k + v)) as f64 * Q8_BYTES))
+                .collect(),
+            // The header does not say which layers are windowed, so count them all in full.
+            sliding: None,
+            needs_checkpoints: g.int("attention.sliding_window").unwrap_or(0) > 0
+                || g.meta.keys().any(|k| k.contains(".ssm.") || k.contains("recurrent")),
+            max_ctx: g.int("context_length").unwrap_or(u64::MAX),
+        })
+    }
+
+    /// Shape of Muse Glimmer 1.5 30B Q4_K from its model card, for planning before the
+    /// download. The split between layers and embeddings is an estimate.
+    pub fn muse_glimmer() -> Self {
+        let (file, other, layers) = (15_700_000_000u64, 1_300_000_000u64, 52usize);
+        Self {
+            block_bytes: vec![(file - other) / layers as u64; layers],
+            other_bytes: other,
+            kv_per_token: vec![2.0 * 256.0 * Q8_BYTES; layers],
+            sliding: Some((2048, 4)),
+            needs_checkpoints: true,
+            max_ctx: 1 << 20,
+        }
+    }
+
+    fn kv_bytes(&self, layer: usize, ctx: u64) -> u64 {
+        let cells = match self.sliding {
+            Some((window, every)) if (layer + 1) % every != 0 => ctx.min(window + 512),
+            _ => ctx,
+        };
+        (self.kv_per_token[layer] * cells as f64) as u64
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub ctx: u64,
+    pub layers: usize,
+    /// Value for `-ngl`. One more than `layers` means the output head is on the GPU too.
+    pub gpu_layers: usize,
+    pub vram: u64,
+    pub cpu_weights: u64,
+    pub kv: u64,
+    pub needs_checkpoints: bool,
+}
+
+impl Plan {
+    pub fn new(shape: &Shape, free_vram: u64, ctx: u64) -> Self {
+        let ctx = ctx.min(shape.max_ctx);
+        let layers = shape.block_bytes.len();
+        let budget = free_vram.saturating_sub(COMPUTE + HEADROOM);
+        let cost = |i: usize| shape.block_bytes[i] + shape.kv_bytes(i, ctx);
+        // llama.cpp moves the last layers to the GPU first.
+        let (mut used, mut on_gpu) = (0u64, 0usize);
+        for i in (0..layers).rev() {
+            if used + cost(i) > budget {
+                break;
+            }
+            used += cost(i);
+            on_gpu += 1;
+        }
+        let total: u64 = shape.block_bytes.iter().sum::<u64>() + shape.other_bytes;
+        let mut on_gpu_weights: u64 = shape.block_bytes[layers - on_gpu..].iter().sum();
+        if on_gpu == layers && used + shape.other_bytes <= budget {
+            on_gpu += 1;
+            used += shape.other_bytes;
+            on_gpu_weights += shape.other_bytes;
+        }
+        Self {
+            ctx,
+            layers,
+            gpu_layers: on_gpu,
+            vram: if on_gpu > 0 { used + COMPUTE } else { 0 },
+            cpu_weights: total - on_gpu_weights,
+            kv: (0..layers).map(|i| shape.kv_bytes(i, ctx)).sum(),
+            needs_checkpoints: shape.needs_checkpoints,
+        }
+    }
+
+    /// Flags for llama-server. The context size is always explicit, because the server
+    /// otherwise shrinks it to fit and long sessions fail later in confusing ways.
+    pub fn args(&self) -> Vec<String> {
+        let mut a: Vec<String> = [
+            "-ngl", &self.gpu_layers.to_string(),
+            "-c", &self.ctx.to_string(),
+            "-np", "1",
+            "-fit", "off",
+            "-fa", "on",
+            "-ctk", "q8_0",
+            "-ctv", "q8_0",
+            "--jinja",
+            "--no-webui",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if self.needs_checkpoints {
+            a.extend(
+                ["--ctx-checkpoints", "48", "--checkpoint-min-step", "2048"].map(String::from),
+            );
+        }
+        a
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Gpu {
+    pub name: String,
+    pub total: u64,
+    pub free: u64,
+}
+
+/// The NVIDIA GPU with the most free memory, if there is one.
+pub fn gpu() -> Option<Gpu> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    parse_gpus(&String::from_utf8_lossy(&out.stdout)).into_iter().max_by_key(|g| g.free)
+}
+
+fn parse_gpus(csv: &str) -> Vec<Gpu> {
+    csv.lines()
+        .filter_map(|l| {
+            let mut f = l.rsplitn(3, ',').map(str::trim);
+            let free = f.next()?.parse::<u64>().ok()? * MIB;
+            let total = f.next()?.parse::<u64>().ok()? * MIB;
+            Some(Gpu { name: f.next()?.to_owned(), total, free })
+        })
+        .collect()
+}
+
+pub fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn muse_splits_on_12_gb_and_fits_on_24_gb() {
+        let s = Shape::muse_glimmer();
+        let small = Plan::new(&s, 10 * GIB, 32_768);
+        assert!((20..45).contains(&small.gpu_layers), "{small:?}");
+        assert!(small.vram <= 10 * GIB && small.cpu_weights > 4 * GIB);
+        let big = Plan::new(&s, 23 * GIB, 32_768);
+        assert_eq!((big.gpu_layers, big.cpu_weights), (53, 0));
+        let none = Plan::new(&s, 0, 32_768);
+        assert_eq!((none.gpu_layers, none.vram), (0, 0));
+    }
+
+    /// Meta's docs give about 14 GB of full-precision cache for the whole 1M window.
+    #[test]
+    fn muse_cache_size_matches_the_published_figure() {
+        let q8 = Plan::new(&Shape::muse_glimmer(), 0, 1 << 20).kv as f64;
+        let bf16 = q8 / Q8_BYTES * 2.0;
+        assert!((13.5e9..14.6e9).contains(&bf16), "{bf16:.3e}");
+    }
+
+    #[test]
+    fn flags_pin_the_context_and_add_checkpoints_only_when_needed() {
+        let mut s = Shape::muse_glimmer();
+        let with = Plan::new(&s, 0, 32_768).args().join(" ");
+        assert!(with.contains("-c 32768") && with.contains("--checkpoint-min-step 2048"));
+        s.needs_checkpoints = false;
+        assert!(!Plan::new(&s, 0, 32_768).args().join(" ").contains("checkpoint"));
+    }
+
+    #[test]
+    fn parses_gpu_list_and_ignores_noise() {
+        let g = parse_gpus("NVIDIA GeForce RTX 5070, 12227, 10340\nN/A\n");
+        assert_eq!(g.len(), 1);
+        assert_eq!((g[0].name.as_str(), g[0].free), ("NVIDIA GeForce RTX 5070", 10340 * MIB));
+    }
+}

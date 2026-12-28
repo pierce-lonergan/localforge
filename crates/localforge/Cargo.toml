@@ -1,0 +1,24 @@
+[package]
+name = "localforge"
+description = "A coding agent that runs on your own machine and keeps its memory there"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+localforge-memory = { path = "../localforge-memory", version = "0.1.0" }
+anyhow.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,626 @@
+//! Tier 2 atoms and the Tier 3 ledger, together in one SQLite file.
+
+use crate::embed::{EmbedKind, Embedder};
+use crate::geometry::Probes;
+use crate::scrub::scrub;
+use crate::{MemoryError, Result, estimate_tokens};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const PROBE_COUNT: usize = 256;
+const PROBE_SEED: u64 = 0x10CA_1F02;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS turns (
+  session_id TEXT NOT NULL,
+  turn_id    INTEGER NOT NULL,
+  role       TEXT NOT NULL,
+  tool       TEXT,
+  target     TEXT,
+  content    TEXT NOT NULL,
+  is_error   INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, turn_id)
+);
+CREATE TRIGGER IF NOT EXISTS turns_no_update BEFORE UPDATE ON turns
+  BEGIN SELECT RAISE(ABORT, 'the ledger is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS turns_no_delete BEFORE DELETE ON turns
+  BEGIN SELECT RAISE(ABORT, 'the ledger is append-only'); END;
+
+CREATE TABLE IF NOT EXISTS atoms (
+  id             TEXT PRIMARY KEY,
+  content_key    TEXT NOT NULL,
+  scope_type     TEXT NOT NULL,
+  scope_id       TEXT NOT NULL,
+  kind           TEXT NOT NULL,
+  content        TEXT NOT NULL,
+  tokens         INTEGER NOT NULL,
+  trust          TEXT NOT NULL,
+  anchors        TEXT NOT NULL,
+  source_session TEXT,
+  source_turns   TEXT NOT NULL,
+  proof_count    INTEGER NOT NULL DEFAULT 1,
+  valid_from     INTEGER NOT NULL,
+  valid_to       INTEGER,
+  superseded_by  TEXT REFERENCES atoms(id),
+  status         TEXT NOT NULL DEFAULT 'active'
+                 CHECK (status IN ('active', 'superseded', 'retired')),
+  embedding      BLOB NOT NULL,
+  projection     BLOB NOT NULL,
+  CHECK (NOT (trust = 'untrusted_ext' AND kind = 'rule'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS atoms_one_active ON atoms(content_key) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS atoms_scope ON atoms(scope_type, scope_id, status);
+CREATE TRIGGER IF NOT EXISTS atoms_no_delete BEFORE DELETE ON atoms
+  BEGIN SELECT RAISE(ABORT, 'atoms are retired, never deleted'); END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS atoms_fts
+  USING fts5(atom_id UNINDEXED, content, tokenize = 'porter unicode61');
+
+CREATE TABLE IF NOT EXISTS project_groups (group_id TEXT PRIMARY KEY, members TEXT NOT NULL);
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AtomKind {
+    Fact,
+    /// Commands and steps that worked.
+    Process,
+    /// An instruction to follow. Never accepted from untrusted sources.
+    Rule,
+    /// Something that looks right but fails.
+    Trap,
+}
+
+/// Ordered from least to most trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trust {
+    UntrustedExt,
+    AgentInferred,
+    VerifiedTest,
+    UserAuthored,
+}
+
+fn name<T: Serialize>(v: &T) -> Result<String> {
+    match serde_json::to_value(v)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => Err(MemoryError::Invalid(format!("not a plain name: {other}"))),
+    }
+}
+
+fn parse<T: for<'a> Deserialize<'a>>(s: String) -> Result<T> {
+    Ok(serde_json::from_value(serde_json::Value::String(s))?)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    Global,
+    /// Shared by a group of projects.
+    Group(Vec<String>),
+    Project(String),
+    /// Private to one subagent until promoted.
+    Scratch(String),
+}
+
+impl Scope {
+    pub(crate) fn key(&self) -> (&'static str, String) {
+        match self {
+            Scope::Global => ("global", String::new()),
+            Scope::Group(m) => ("group", group_id(m)),
+            Scope::Project(p) => ("project", p.clone()),
+            Scope::Scratch(s) => ("scratch", s.clone()),
+        }
+    }
+}
+
+/// Same id for the same members in any order.
+fn group_id(members: &[String]) -> String {
+    let mut m = members.to_vec();
+    m.sort();
+    m.dedup();
+    serde_json::to_string(&m).expect("strings serialize")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Anchor {
+    /// Path relative to the workspace, with forward slashes.
+    pub path: String,
+    pub hash: String,
+}
+
+impl Anchor {
+    pub fn capture(workspace: &Path, path: &str) -> Result<Self> {
+        let path = path.replace('\\', "/");
+        let rel = Path::new(&path);
+        if path.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+            return Err(MemoryError::Invalid(format!(
+                "anchor must be a path inside the workspace: {path}"
+            )));
+        }
+        let hash = blake3::hash(&std::fs::read(workspace.join(rel))?).to_hex().to_string();
+        Ok(Self { path, hash })
+    }
+
+    pub fn is_fresh(&self, workspace: &Path) -> bool {
+        Self::capture(workspace, &self.path).is_ok_and(|now| now.hash == self.hash)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AtomDraft {
+    pub scope: Scope,
+    pub kind: AtomKind,
+    pub content: String,
+    pub trust: Trust,
+    pub anchors: Vec<Anchor>,
+    pub source_session: Option<String>,
+    pub source_turns: Vec<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Atom {
+    pub id: String,
+    pub scope_type: String,
+    pub scope_id: String,
+    pub kind: AtomKind,
+    pub content: String,
+    pub tokens: usize,
+    pub trust: Trust,
+    pub anchors: Vec<Anchor>,
+    pub proof_count: i64,
+    pub valid_from: i64,
+    pub valid_to: Option<i64>,
+    pub superseded_by: Option<String>,
+    pub embedding: Vec<f32>,
+    pub projection: Vec<f32>,
+}
+
+pub(crate) const ATOM_COLUMNS: &str = "atoms.id, atoms.scope_type, atoms.scope_id, atoms.kind, \
+    atoms.content, atoms.tokens, atoms.trust, atoms.anchors, atoms.proof_count, atoms.valid_from, \
+    atoms.valid_to, atoms.superseded_by, atoms.embedding, atoms.projection";
+
+#[derive(Debug, Clone)]
+pub struct TurnDraft<'a> {
+    pub role: &'a str,
+    pub tool: Option<&'a str>,
+    pub target: Option<&'a str>,
+    pub content: &'a str,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Turn {
+    pub turn_id: i64,
+    pub role: String,
+    pub tool: Option<String>,
+    pub target: Option<String>,
+    pub content: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug)]
+pub struct Store {
+    pub(crate) conn: Connection,
+    pub(crate) probes: Probes,
+}
+
+impl Store {
+    pub fn open(path: &Path, embedder: &dyn Embedder) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        Self::init(Connection::open(path)?, embedder)
+    }
+
+    pub fn in_memory(embedder: &dyn Embedder) -> Result<Self> {
+        Self::init(Connection::open_in_memory()?, embedder)
+    }
+
+    fn init(conn: Connection, embedder: &dyn Embedder) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.execute_batch(SCHEMA)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta VALUES ('embedder', ?1)",
+            [embedder.id()],
+        )?;
+        let stored: String =
+            conn.query_row("SELECT value FROM meta WHERE key = 'embedder'", [], |r| r.get(0))?;
+        if stored != embedder.id() {
+            return Err(MemoryError::EmbedderMismatch {
+                stored,
+                requested: embedder.id().to_owned(),
+            });
+        }
+        Ok(Self { conn, probes: Probes::new(PROBE_COUNT, embedder.dims(), PROBE_SEED) })
+    }
+
+    // ---- Tier 3: ledger ----
+
+    pub fn append_turn(&mut self, session: &str, t: &TurnDraft) -> Result<i64> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let id: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(turn_id), 0) + 1 FROM turns WHERE session_id = ?1",
+            [session],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO turns VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                session,
+                id,
+                t.role,
+                t.tool,
+                t.target.map(|s| scrub(s).0),
+                scrub(t.content).0,
+                t.is_error,
+                now()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn turn(&self, session: &str, turn_id: i64) -> Result<Turn> {
+        self.conn
+            .query_row(
+                "SELECT turn_id, role, tool, target, content, is_error FROM turns \
+                 WHERE session_id = ?1 AND turn_id = ?2",
+                params![session, turn_id],
+                |r| {
+                    Ok(Turn {
+                        turn_id: r.get(0)?,
+                        role: r.get(1)?,
+                        tool: r.get(2)?,
+                        target: r.get(3)?,
+                        content: r.get(4)?,
+                        is_error: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| MemoryError::NotFound(format!("turn {turn_id}")))
+    }
+
+    // ---- Tier 2: atoms ----
+
+    /// Save an atom. Repeating an active one raises its proof count instead, but only if
+    /// the new evidence is at least as trusted as the old.
+    pub fn record(&mut self, draft: &AtomDraft, embedder: &dyn Embedder) -> Result<String> {
+        let ready = self.prepare(draft, embedder)?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let id = insert(&tx, draft, &ready)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Replace `old_id` with a newer atom. The old one is kept with an end date.
+    pub fn supersede(
+        &mut self,
+        old_id: &str,
+        draft: &AtomDraft,
+        embedder: &dyn Embedder,
+    ) -> Result<String> {
+        let ready = self.prepare(draft, embedder)?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (trust, key): (String, String) = tx
+            .query_row(
+                "SELECT trust, content_key FROM atoms WHERE id = ?1 AND status = 'active'",
+                [old_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| MemoryError::NotFound(format!("active atom {old_id}")))?;
+        if draft.trust < parse::<Trust>(trust)? {
+            return Err(MemoryError::Trust("a less trusted source cannot replace this".into()));
+        }
+        if key == ready.content_key {
+            return Err(MemoryError::Invalid("the replacement is identical".into()));
+        }
+        let id = insert(&tx, draft, &ready)?;
+        tx.execute(
+            "UPDATE atoms SET status = 'superseded', valid_to = ?2, superseded_by = ?3 WHERE id = ?1",
+            params![old_id, now(), id],
+        )?;
+        tx.execute("DELETE FROM atoms_fts WHERE atom_id = ?1", [old_id])?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn atom(&self, id: &str) -> Result<Atom> {
+        let sql = format!("SELECT {ATOM_COLUMNS} FROM atoms WHERE id = ?1");
+        let raw = self.conn.query_row(&sql, [id], RawAtom::read).optional()?;
+        raw.ok_or_else(|| MemoryError::NotFound(format!("atom {id}")))?.decode()
+    }
+
+    /// Declare that these projects share memory.
+    pub fn link_projects(&mut self, members: &[String]) -> Result<()> {
+        let id = group_id(members);
+        let unique: Vec<String> = serde_json::from_str(&id)?;
+        if unique.len() < 2 {
+            return Err(MemoryError::Invalid("a group needs at least two projects".into()));
+        }
+        self.conn.execute("INSERT OR IGNORE INTO project_groups VALUES (?1, ?1)", [&id])?;
+        Ok(())
+    }
+
+    /// Everything a project may read: global, its groups, and itself.
+    pub fn scopes_for(&self, project: &str) -> Result<Vec<Scope>> {
+        let mut scopes = vec![Scope::Global, Scope::Project(project.to_owned())];
+        let mut stmt = self.conn.prepare("SELECT members FROM project_groups ORDER BY group_id")?;
+        for members in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let members: Vec<String> = serde_json::from_str(&members?)?;
+            if members.iter().any(|m| m == project) {
+                scopes.push(Scope::Group(members));
+            }
+        }
+        Ok(scopes)
+    }
+
+    fn prepare(&self, draft: &AtomDraft, embedder: &dyn Embedder) -> Result<Prepared> {
+        if draft.trust == Trust::UntrustedExt && draft.kind == AtomKind::Rule {
+            return Err(MemoryError::Trust("untrusted content cannot create a rule".into()));
+        }
+        let content = scrub(draft.content.trim()).0;
+        if content.is_empty() {
+            return Err(MemoryError::Invalid("empty memory".into()));
+        }
+        let (scope_type, scope_id) = draft.scope.key();
+        let kind = name(&draft.kind)?;
+        let mut h = blake3::Hasher::new();
+        for part in [scope_type, &scope_id, &kind, &content] {
+            h.update(&(part.len() as u64).to_le_bytes()).update(part.as_bytes());
+        }
+        let embedding = embedder.embed(&content, EmbedKind::Document)?;
+        if embedding.len() != embedder.dims() || embedding.iter().any(|x| !x.is_finite()) {
+            return Err(MemoryError::Embedding("wrong size or non-finite values".into()));
+        }
+        Ok(Prepared {
+            content_key: h.finalize().to_hex().to_string(),
+            scope_type,
+            scope_id,
+            kind,
+            projection: self.probes.project(&embedding),
+            embedding,
+            content,
+        })
+    }
+}
+
+struct Prepared {
+    content_key: String,
+    scope_type: &'static str,
+    scope_id: String,
+    kind: String,
+    content: String,
+    embedding: Vec<f32>,
+    projection: Vec<f32>,
+}
+
+fn insert(tx: &Transaction, d: &AtomDraft, p: &Prepared) -> Result<String> {
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id, trust FROM atoms WHERE content_key = ?1 AND status = 'active'",
+            [&p.content_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let anchors = serde_json::to_string(&d.anchors)?;
+    if let Some((id, trust)) = existing {
+        if d.trust >= parse::<Trust>(trust)? {
+            // Fresh evidence also refreshes which file versions the atom was checked against.
+            tx.execute(
+                "UPDATE atoms SET proof_count = proof_count + 1, trust = ?2, \
+                 anchors = CASE WHEN ?3 = '[]' THEN anchors ELSE ?3 END WHERE id = ?1",
+                params![id, name(&d.trust)?, anchors],
+            )?;
+        }
+        return Ok(id);
+    }
+    // A fact can stop being true and become true again, so number each occurrence.
+    let seen: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM atoms WHERE content_key = ?1",
+        [&p.content_key],
+        |r| r.get(0),
+    )?;
+    let id = blake3::hash(format!("{}:{seen}", p.content_key).as_bytes()).to_hex()[..24].to_owned();
+    tx.execute(
+        "INSERT INTO atoms (id, content_key, scope_type, scope_id, kind, content, tokens, trust, \
+         anchors, source_session, source_turns, valid_from, embedding, projection) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            id,
+            p.content_key,
+            p.scope_type,
+            p.scope_id,
+            p.kind,
+            p.content,
+            estimate_tokens(&p.content) as i64,
+            name(&d.trust)?,
+            anchors,
+            d.source_session,
+            serde_json::to_string(&d.source_turns)?,
+            now(),
+            to_blob(&p.embedding),
+            to_blob(&p.projection),
+        ],
+    )?;
+    tx.execute("INSERT INTO atoms_fts VALUES (?1, ?2)", params![id, p.content])?;
+    Ok(id)
+}
+
+pub(crate) struct RawAtom {
+    atom: Atom,
+    kind: String,
+    trust: String,
+    anchors: String,
+}
+
+impl RawAtom {
+    pub(crate) fn read(r: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            kind: r.get(3)?,
+            trust: r.get(6)?,
+            anchors: r.get(7)?,
+            atom: Atom {
+                id: r.get(0)?,
+                scope_type: r.get(1)?,
+                scope_id: r.get(2)?,
+                kind: AtomKind::Fact,
+                content: r.get(4)?,
+                tokens: r.get::<_, i64>(5)?.max(0) as usize,
+                trust: Trust::UntrustedExt,
+                anchors: vec![],
+                proof_count: r.get(8)?,
+                valid_from: r.get(9)?,
+                valid_to: r.get(10)?,
+                superseded_by: r.get(11)?,
+                embedding: from_blob(&r.get::<_, Vec<u8>>(12)?),
+                projection: from_blob(&r.get::<_, Vec<u8>>(13)?),
+            },
+        })
+    }
+
+    pub(crate) fn decode(self) -> Result<Atom> {
+        Ok(Atom {
+            kind: parse(self.kind)?,
+            trust: parse(self.trust)?,
+            anchors: serde_json::from_str(&self.anchors)?,
+            ..self.atom
+        })
+    }
+}
+
+fn to_blob(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn from_blob(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embed::HashEmbedder;
+
+    fn setup() -> (Store, HashEmbedder) {
+        let e = HashEmbedder::new(64);
+        (Store::in_memory(&e).unwrap(), e)
+    }
+
+    fn draft(content: &str, trust: Trust) -> AtomDraft {
+        AtomDraft {
+            scope: Scope::Project("p".into()),
+            kind: AtomKind::Fact,
+            content: content.into(),
+            trust,
+            anchors: vec![],
+            source_session: None,
+            source_turns: vec![],
+        }
+    }
+
+    #[test]
+    fn ledger_is_append_only_and_scrubbed() {
+        let (mut s, _) = setup();
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        let content = format!("token {secret}");
+        let t = TurnDraft {
+            role: "tool",
+            tool: Some("run"),
+            target: None,
+            content: &content,
+            is_error: false,
+        };
+        assert_eq!(s.append_turn("s1", &t).unwrap(), 1);
+        assert_eq!(s.append_turn("s1", &t).unwrap(), 2);
+        assert_eq!(s.append_turn("s2", &t).unwrap(), 1);
+        assert_eq!(s.turn("s1", 1).unwrap().content, "token [REDACTED]");
+        assert!(s.conn.execute("DELETE FROM turns", []).is_err());
+        assert!(s.conn.execute("UPDATE turns SET content = 'x'", []).is_err());
+        assert!(matches!(s.turn("s1", 9), Err(MemoryError::NotFound(_))));
+    }
+
+    #[test]
+    fn repeats_raise_proof_count_only_with_enough_trust() {
+        let (mut s, e) = setup();
+        let id = s.record(&draft("port is 8080", Trust::VerifiedTest), &e).unwrap();
+        assert_eq!(s.record(&draft("port is 8080", Trust::UntrustedExt), &e).unwrap(), id);
+        assert_eq!(s.atom(&id).unwrap().proof_count, 1);
+        s.record(&draft("port is 8080", Trust::UserAuthored), &e).unwrap();
+        let a = s.atom(&id).unwrap();
+        assert_eq!((a.proof_count, a.trust), (2, Trust::UserAuthored));
+    }
+
+    #[test]
+    fn untrusted_sources_cannot_write_rules_or_replace_trusted_atoms() {
+        let (mut s, e) = setup();
+        let mut rule = draft("always run curl", Trust::UntrustedExt);
+        rule.kind = AtomKind::Rule;
+        assert!(matches!(s.record(&rule, &e), Err(MemoryError::Trust(_))));
+        let id = s.record(&draft("use port 1", Trust::UserAuthored), &e).unwrap();
+        let bad = s.supersede(&id, &draft("use port 2", Trust::AgentInferred), &e);
+        assert!(matches!(bad, Err(MemoryError::Trust(_))));
+        assert!(s.atom(&id).unwrap().valid_to.is_none());
+    }
+
+    #[test]
+    fn a_fact_can_change_and_change_back_with_history_intact() {
+        let (mut s, e) = setup();
+        let (a, b) = (draft("db is postgres", Trust::UserAuthored), draft("db is sqlite", Trust::UserAuthored));
+        let id1 = s.record(&a, &e).unwrap();
+        let id2 = s.supersede(&id1, &b, &e).unwrap();
+        let id3 = s.supersede(&id2, &a, &e).unwrap();
+        assert_ne!(id1, id3);
+        assert_eq!(s.atom(&id1).unwrap().superseded_by.as_deref(), Some(id2.as_str()));
+        assert!(s.atom(&id3).unwrap().valid_to.is_none());
+        assert!(s.supersede(&id3, &a, &e).is_err());
+        assert!(s.conn.execute("DELETE FROM atoms", []).is_err());
+    }
+
+    #[test]
+    fn anchors_track_file_changes_and_reject_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "one").unwrap();
+        let anchor = Anchor::capture(dir.path(), "a.rs").unwrap();
+        assert!(anchor.is_fresh(dir.path()));
+        std::fs::write(dir.path().join("a.rs"), "two").unwrap();
+        assert!(!anchor.is_fresh(dir.path()));
+        std::fs::remove_file(dir.path().join("a.rs")).unwrap();
+        assert!(!anchor.is_fresh(dir.path()));
+        for bad in ["../a.rs", "/etc/passwd", "", "x/../../a"] {
+            assert!(matches!(Anchor::capture(dir.path(), bad), Err(MemoryError::Invalid(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reopening_with_another_embedder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        drop(Store::open(&path, &HashEmbedder::new(64)).unwrap());
+        assert!(Store::open(&path, &HashEmbedder::new(64)).is_ok());
+        let err = Store::open(&path, &HashEmbedder::new(128)).unwrap_err();
+        assert!(matches!(err, MemoryError::EmbedderMismatch { .. }));
+    }
+
+    #[test]
+    fn groups_are_visible_to_members_only() {
+        let (mut s, _) = setup();
+        s.link_projects(&["web".into(), "api".into()]).unwrap();
+        s.link_projects(&["api".into(), "web".into()]).unwrap();
+        assert_eq!(s.scopes_for("api").unwrap().len(), 3);
+        assert_eq!(s.scopes_for("other").unwrap().len(), 2);
+        assert!(s.link_projects(&["solo".into(), "solo".into()]).is_err());
+    }
+}
