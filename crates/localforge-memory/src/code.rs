@@ -7,7 +7,6 @@
 mod extract;
 mod resolve;
 
-use crate::scrub::scrub;
 use crate::store::Store;
 use crate::{MemoryError, Result};
 use extract::{Form, Lang, Parsed};
@@ -395,7 +394,7 @@ impl Store {
                 "INSERT INTO code_symbols (file, name, qualified, kind, start_line, end_line, signature, local, alias) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?
-            .execute(params![file, s.name, s.qualified, s.kind, s.start as i64, s.end as i64, scrub(&s.signature).0, s.local, s.default.then_some("default")])?;
+            .execute(params![file, s.name, s.qualified, s.kind, s.start as i64, s.end as i64, s.signature, s.local, s.default.then_some("default")])?;
             rows.insert(s.id, tx.last_insert_rowid());
         }
         for c in &parsed.calls {
@@ -1139,6 +1138,21 @@ mod tests {
         assert_eq!(p.index().linked, LINK_BATCH + 9);
         p.write("a.rs", many.replace("fn g", "fn h"));
         assert_eq!(p.index().linked, 0);
+    }
+
+    #[test]
+    fn secrets_are_removed_before_text_is_cut_or_split() {
+        let key = format!("ghp_{}", "aB3dE6gH9jK2mN5pQ8sT1vW4aB3dE6gH9jK2");
+        let mut p = Project::new(&[
+            // The signature is cut 11 characters into the key.
+            ("a.py", &format!("def f({}, x=\"{key}\"):\n    pass\n", "a".repeat(136))),
+            ("b.js", &format!("import run from 'https://u:hunter2hunter2@example.com/run.js';\nrun();\nconst t = {{ '{key}': () => 1, '{key}': {{ go() {{}} }} }};\nt.{key}();\n")),
+        ]);
+        p.index();
+        let all = "SELECT group_concat(name || qualified || signature) || (SELECT group_concat(path || name) FROM code_calls) FROM code_symbols";
+        let stored: String = p.store.conn.query_row(all, [], |r| r.get(0)).unwrap();
+        assert!(!stored.contains("ghp_") && !stored.contains("hunter2"), "{stored}");
+        assert!(stored.contains("t.[REDACTED].go") && stored.contains("example.com/run"), "{stored}");
     }
 
     #[test]

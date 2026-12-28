@@ -1,6 +1,7 @@
 //! Pull definitions and calls out of one source file.
 
 use super::resolve::{file_parts, is_index};
+use crate::scrub::scrub;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
@@ -267,7 +268,7 @@ impl<'s> Walk<'s> {
     /// Open a scope whose name is added to everything inside it.
     fn open_named(&mut self, depth: usize, place: Place, name: String) {
         self.open(depth, place);
-        self.names.push(name);
+        self.names.push(clean(name));
         if place == Place::Type {
             let owner = Some(self.names.len() - 1);
             self.frames.last_mut().expect("just opened").owner = owner;
@@ -286,7 +287,7 @@ impl<'s> Walk<'s> {
         let separator = if self.lang == Lang::Rust { "::" } else { "." };
         self.out.symbols.push(Symbol {
             id,
-            name: name.to_owned(),
+            name: self.names.last().cloned().unwrap_or_default(),
             qualified: self.names.join(separator),
             kind,
             start: n.start_position().row + 1,
@@ -353,6 +354,7 @@ impl<'s> Walk<'s> {
     fn call(&mut self, at: Node, form: Form, path: Vec<String>) {
         if path.last().is_some_and(|name| !name.is_empty() && name.len() <= MAX_NAME) {
             let line = at.start_position().row + 1;
+            let path = path.into_iter().map(clean).collect();
             self.out.calls.push(Call { caller: self.top().caller, form, path, line, scope: self.top().scope });
         }
     }
@@ -966,10 +968,12 @@ impl<'s> Walk<'s> {
 
     /// `./a` and `../a` are relative to this file, other names can be anywhere.
     fn js_module(&self, source: &str) -> Vec<String> {
+        // A URL can hold a password, which is no longer recognized once it is split.
+        let source = &scrub(source).0;
         let source = [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"]
             .iter()
             .find_map(|e| source.strip_suffix(e))
-            .unwrap_or(source);
+            .unwrap_or(source.as_str());
         let up = source.split('/').filter(|p| *p == "..").count();
         let mut path = if source.starts_with('.') { self.above(up) } else { vec![] };
         let parts = source.split('/').filter(|p| !matches!(*p, "" | "." | ".." | "@" | "~"));
@@ -1063,6 +1067,11 @@ fn unquote(s: &str) -> &str {
     s.trim_matches(['"', '\'', '`'])
 }
 
+/// A key of an object can be a secret. Known secrets are longer than most names.
+fn clean(name: String) -> String {
+    if name.len() < 15 || !name.bytes().any(|b| b.is_ascii_digit()) { name } else { scrub(&name).0 }
+}
+
 /// The source from the start of a definition to its body, on one line.
 fn signature(src: &str, n: Node, cut: Option<Node>) -> String {
     // `struct A(u8);` has a body too, but it is short and worth showing.
@@ -1079,9 +1088,10 @@ fn signature(src: &str, n: Node, cut: Option<Node>) -> String {
             break;
         }
     }
-    let line = line.trim_end_matches(['{', ';', ':', '=', ' ']);
+    // Before the cut, because half a secret no longer looks like one.
+    let line = scrub(line.trim_end_matches(['{', ';', ':', '=', ' '])).0;
     match line.char_indices().nth(MAX_SIGNATURE) {
         Some((at, _)) => format!("{}...", &line[..at]),
-        None => line.to_owned(),
+        None => line,
     }
 }
