@@ -219,8 +219,9 @@ mod tests {
     fn muse_splits_on_12_gb_and_fits_on_24_gb() {
         let s = Shape::muse_glimmer();
         let small = Plan::new(&s, 10 * GIB, 32_768);
-        assert!((20..45).contains(&small.gpu_layers), "{small:?}");
-        assert!(small.vram <= 10 * GIB && small.cpu_weights > 4 * GIB);
+        // docs/MODELS.md gives these numbers. The output head counts as one more layer.
+        assert_eq!((small.gpu_layers - 1, gib(small.cpu_weights).as_str()), (28, "7.4 GiB"));
+        assert!(small.vram <= 10 * GIB);
         let big = Plan::new(&s, 23 * GIB, 32_768);
         assert_eq!((big.gpu_layers, big.cpu_weights), (53, s.other_bytes));
         let none = Plan::new(&s, 0, 32_768);

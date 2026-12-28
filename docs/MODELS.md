@@ -21,7 +21,7 @@ localforge plan
 localforge run "fix the failing test" --gguf Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 ```
 
-- **12 GB cards cannot hold it.** With about 10 GB of VRAM free, the planner puts 34 of 52 layers on the GPU and about 6 GB on the CPU. This is an estimate from the model card. The real file will give exact numbers.
+- **12 GB cards cannot hold it.** With 10 GiB of VRAM free, the planner puts 28 of 52 layers on the GPU and about 7.4 GiB on the CPU. This is an estimate from the model card. The real file gives a closer one.
 - Three of every four layers see only the last 2,048 tokens. The cache stays small, but the server cannot rewind it freely, so LocalForge turns on context checkpoints.
 - Meta recommends temperature 1.0. The LocalForge default is 0.2, so pass `--temperature 1.0`.
 
