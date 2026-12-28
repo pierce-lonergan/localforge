@@ -346,20 +346,41 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Escaped lines, with long runs of one character and repeated lines written as a number.
+/// As padding they could push the part that matters off the screen.
+fn without_padding<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut groups: Vec<(&str, usize)> = vec![];
+    for line in lines {
+        match groups.last_mut() {
+            Some((last, n)) if *last == line => *n += 1,
+            _ => groups.push((line, 1)),
+        }
+    }
+    let short = |(line, n): (&str, usize)| {
+        let mut out = String::new();
+        for run in line.chars().collect::<Vec<_>>().chunk_by(|a, b| a == b) {
+            let c = run[0].escape_debug();
+            out += &if run.len() > 40 { format!("[{} times '{c}']", run.len()) } else { c.to_string().repeat(run.len()) };
+        }
+        if n > 1 { format!("{out} [{n} times]") } else { out }
+    };
+    groups.into_iter().map(short).collect()
+}
+
 /// What to show before asking. A long text scrolls its start off the screen, so the start
 /// and the length are repeated right above the question.
 fn question(ask: &tools::Ask) -> String {
-    let (what, text) = match ask {
-        tools::Ask::Command(c) => ("run this command?".to_owned(), c.escape_debug().to_string()),
+    let (what, text, n) = match ask {
+        tools::Ask::Command(c) => ("run this command?".to_owned(), without_padding(c.split('\n')).join("\\n"), c.chars().count()),
         tools::Ask::Edit { path, text } => {
-            let text = text.lines().map(|l| l.escape_debug().to_string()).collect::<Vec<_>>();
-            (format!("change {}? Other programs act on it by themselves.", safe_line(path)), text.join("\n  "))
+            let what = format!("change {}? Other programs act on it by themselves.", safe_line(path));
+            (what, without_padding(text.lines()).join("\n  "), text.chars().count())
         }
     };
-    let n = text.chars().count();
     let again = if n > 300 {
         let start: String = text.chars().take(100).collect();
-        format!("  [{n} characters, starting with: {start}]\n")
+        let more = if text.chars().count() > 300 { ". It may not fit on the screen, so scroll up and read all of it" } else { "" };
+        format!("  [{n} characters, starting with: {start}{more}]\n")
     } else {
         String::new()
     };
@@ -391,10 +412,28 @@ mod tests {
         for pad in [" ".repeat(20_000), "# building\n".repeat(2_000)] {
             let command = format!("Remove-Item -Recurse src #{pad}cargo test");
             let shown = question(&tools::Ask::Command(&command));
-            let last = &shown[shown.len() - 200..];
+            let last = &shown[shown.len().saturating_sub(200)..];
             assert!(last.contains("Remove-Item -Recurse src") && last.contains("characters"), "{last}");
         }
         assert_eq!(question(&tools::Ask::Command("cargo test")), "\nrun this command?\n  cargo test\n[y/N] ");
+    }
+
+    #[test]
+    fn nothing_can_hide_in_the_middle_of_padding() {
+        let edit = |text: &str| question(&tools::Ask::Edit { path: "AGENTS.md", text });
+        let run = |text: &str| question(&tools::Ask::Command(text));
+        for pad in [" ".repeat(20_000), "# building\n".repeat(2_000), "\n".repeat(2_000)] {
+            let text = format!("cargo test{pad}; Remove-Item -Recurse src #{pad} cargo test");
+            for shown in [run(&text), edit(&text)] {
+                assert!(shown.contains("; Remove-Item -Recurse src #") && shown.len() < 700, "{shown}");
+            }
+        }
+        // Text that is no simple padding cannot be shortened, so the question says what to do.
+        let long: String = (0..2_000).map(|i| format!("# step {i}\n")).collect();
+        for shown in [run(&long), edit(&long)] {
+            assert!(shown.contains("# step 1000") && shown.lines().rev().nth(1).unwrap().contains("scroll up"));
+        }
+        assert_eq!(edit("a\n    b\nb"), "\nchange AGENTS.md? Other programs act on it by themselves.\n  a\n      b\n  b\n[y/N] ");
     }
 
     #[test]
