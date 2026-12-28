@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS turns (
 );
 CREATE TRIGGER IF NOT EXISTS turns_no_update BEFORE UPDATE ON turns
   BEGIN SELECT RAISE(ABORT, 'the ledger is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS turns_no_replace BEFORE INSERT ON turns
+  WHEN EXISTS (SELECT 1 FROM turns WHERE session_id = NEW.session_id AND turn_id = NEW.turn_id)
+  BEGIN SELECT RAISE(ABORT, 'the ledger is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS turns_no_delete BEFORE DELETE ON turns
   BEGIN SELECT RAISE(ABORT, 'the ledger is append-only'); END;
 
@@ -434,28 +437,30 @@ struct Prepared {
 }
 
 fn insert(tx: &Transaction, d: &AtomDraft, p: &Prepared) -> Result<String> {
-    let existing: Option<(String, String)> = tx
+    let existing: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT id, trust FROM atoms WHERE content_key = ?1 AND status = 'active'",
+            "SELECT id, trust, anchors FROM atoms WHERE content_key = ?1 AND status = 'active'",
             [&p.content_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let anchors = serde_json::to_string(&d.anchors)?;
-    if let Some((id, trust)) = existing {
+    if let Some((id, trust, anchors)) = existing {
         let old = parse::<Trust>(trust)?;
-        if d.trust < old && d.trust >= Trust::AgentInferred && !d.anchors.is_empty() {
-            // The text is the same and was checked against these files, so keep it usable.
-            tx.execute("UPDATE atoms SET anchors = ?2 WHERE id = ?1", params![id, anchors])?;
+        // Fresh evidence refreshes the files it names and keeps the other ones. A less
+        // trusted source cannot make the note depend on more files.
+        let mut anchors: Vec<Anchor> = serde_json::from_str(&anchors)?;
+        for new in &d.anchors {
+            match anchors.iter_mut().find(|a| a.path == new.path) {
+                Some(a) if d.trust >= Trust::AgentInferred => *a = new.clone(),
+                None if d.trust >= old => anchors.push(new.clone()),
+                _ => {}
+            }
         }
-        if d.trust >= old {
-            // Fresh evidence also refreshes which file versions the atom was checked against.
-            tx.execute(
-                "UPDATE atoms SET proof_count = proof_count + 1, trust = ?2, \
-                 anchors = CASE WHEN ?3 = '[]' THEN anchors ELSE ?3 END WHERE id = ?1",
-                params![id, name(&d.trust)?, anchors],
-            )?;
-        }
+        let confirmed = d.trust >= old;
+        tx.execute(
+            "UPDATE atoms SET proof_count = proof_count + ?2, trust = ?3, anchors = ?4 WHERE id = ?1",
+            params![id, confirmed, name(&d.trust.max(old))?, serde_json::to_string(&anchors)?],
+        )?;
         return Ok(id);
     }
     // A fact can stop being true and become true again, so number each occurrence.
@@ -478,7 +483,7 @@ fn insert(tx: &Transaction, d: &AtomDraft, p: &Prepared) -> Result<String> {
             p.content,
             estimate_tokens(&p.content) as i64,
             name(&d.trust)?,
-            anchors,
+            serde_json::to_string(&d.anchors)?,
             d.source_session,
             serde_json::to_string(&d.source_turns)?,
             now(),
@@ -678,5 +683,42 @@ mod tests {
         let t = TurnDraft { role: "tool", tool: Some(&name), target: None, content: "x", is_error: true };
         s.append_turn("s", &t).unwrap();
         assert_eq!(s.turn("s", 1).unwrap().tool.as_deref(), Some("[REDACTED]"));
+    }
+
+    #[test]
+    fn repeating_a_note_keeps_its_other_anchors() {
+        let (mut s, e) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a.rs", "b.rs", "c.rs"] {
+            std::fs::write(dir.path().join(f), "one").unwrap();
+        }
+        let anchor = |f: &str| Anchor::capture(dir.path(), f).unwrap();
+        let mut d = draft("login needs the parser and the session", Trust::UserAuthored);
+        d.anchors = vec![anchor("a.rs"), anchor("b.rs")];
+        s.record(&d, &e).unwrap();
+        std::fs::write(dir.path().join("b.rs"), "two").unwrap();
+        // The agent may confirm the user's note, but not tie it to one more file.
+        (d.trust, d.anchors) = (Trust::AgentInferred, vec![anchor("b.rs"), anchor("c.rs")]);
+        let id = s.record(&d, &e).unwrap();
+        let note = s.atom(&id).unwrap();
+        assert_eq!(note.anchors.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(), ["a.rs", "b.rs"]);
+        assert!(note.trust == Trust::UserAuthored && note.proof_count == 1);
+        assert!(note.anchors.iter().all(|a| a.is_fresh(dir.path())));
+        std::fs::write(dir.path().join("a.rs"), "two").unwrap();
+        assert!(!note.anchors.iter().all(|a| a.is_fresh(dir.path())));
+        (d.trust, d.anchors) = (Trust::UserAuthored, vec![anchor("c.rs")]);
+        s.record(&d, &e).unwrap();
+        assert_eq!(s.atom(&id).unwrap().anchors.len(), 3);
+    }
+
+    #[test]
+    fn a_turn_cannot_be_replaced() {
+        let (mut s, _) = setup();
+        let t = TurnDraft { role: "user", tool: None, target: None, content: "first", is_error: false };
+        s.append_turn("s", &t).unwrap();
+        let sql = "REPLACE INTO turns VALUES ('s', 1, 'user', NULL, NULL, 'changed', 0, 0)";
+        assert!(s.conn.execute(sql, []).is_err());
+        assert_eq!(s.turn("s", 1).unwrap().content, "first");
+        assert_eq!(s.append_turn("s", &t).unwrap(), 2);
     }
 }

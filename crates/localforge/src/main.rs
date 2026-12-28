@@ -3,6 +3,8 @@ mod bench;
 mod code;
 mod gguf;
 mod llm;
+#[cfg(test)]
+mod more_tests;
 mod plan;
 mod server;
 mod tools;

@@ -161,8 +161,9 @@ mod tests {
             let _ = s.read(&mut [0; 4096]);
             let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
         });
-        let (shell, nap) = if cfg!(windows) { ("powershell", ["-Command", "Start-Sleep 20"]) } else { ("sh", ["-c", "sleep 20"]) };
-        let child = Command::new(shell).args(nap).spawn().unwrap();
+        // Like the guard, it ends when its input closes.
+        let (shell, wait) = if cfg!(windows) { ("powershell", ["-Command", "[Console]::In.ReadToEnd()"]) } else { ("sh", ["-c", "cat"]) };
+        let child = Command::new(shell).args(wait).stdin(Stdio::piped()).spawn().unwrap();
         let client = Client::new(&url, Some("right".into()), false).unwrap();
         let mut server = Server { child, client };
         assert!(server.wait_ready(Duration::from_secs(5), Path::new("none")).is_err());

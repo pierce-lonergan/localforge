@@ -2,7 +2,8 @@
 //!
 //! Messages are only appended. Old tool output is marked as foldable without touching the
 //! prompt, then folded in one batch when keeping it has cost about as much as rebuilding
-//! the cache would. Folding is reversible, because the ledger keeps the original text.
+//! the cache would and there is enough of it. This is a heuristic with no proven bound.
+//! Folding is reversible, because the original text is kept.
 
 use crate::estimate_tokens;
 use serde_json::Value;
@@ -68,6 +69,7 @@ pub enum Strategy {
 pub struct SweepPolicy {
     pub strategy: Strategy,
     /// Cost of carrying one dead token for one step, relative to prefilling one token.
+    /// Like the limits below, a starting value that has not been calibrated.
     pub rho: f64,
     pub min_dead_for_rent: usize,
     pub min_dead_for_pressure: usize,
@@ -118,6 +120,8 @@ struct Entry {
     hash: blake3::Hash,
     /// Already a stub, or a pointer to an identical earlier message.
     folded: bool,
+    /// The text before folding. The ledger only has a copy with secrets removed.
+    original: Option<String>,
 }
 
 #[derive(Debug)]
@@ -160,7 +164,7 @@ impl WorkingContext {
             self.step += 1;
         }
         let hash = blake3::hash(msg.content.as_bytes());
-        let mut folded = false;
+        let (mut folded, mut original) = (false, None);
         if msg.role == Role::Tool && estimate_tokens(&msg.content) >= self.policy.min_fold_tokens {
             let twin = self.entries.iter().position(|e| {
                 !e.folded && e.msg.role == Role::Tool && e.hash == hash && !self.is_dead(e)
@@ -169,14 +173,15 @@ impl WorkingContext {
                 // The text was just asked for again, so it is as recent as this step.
                 self.entries[i].step = self.step;
                 let turn = self.entries[i].msg.turn;
-                msg.content = format!(
+                let pointer = format!(
                     "[SAME AS turn={turn} -> identical output is above. If it has been folded since, call restore_turn({turn})]"
                 );
+                original = Some(std::mem::replace(&mut msg.content, pointer));
                 folded = true;
             }
         }
         let tokens = message_tokens(&msg);
-        self.entries.push(Entry { msg, step: self.step, tokens, hash, folded });
+        self.entries.push(Entry { msg, step: self.step, tokens, hash, folded, original });
     }
 
     pub fn tokens(&self) -> usize {
@@ -238,6 +243,12 @@ impl WorkingContext {
         self.limit = limit;
     }
 
+    /// The exact text of a tool message, whether or not it has been folded.
+    pub fn original(&self, turn: i64) -> Option<&str> {
+        let e = self.entries.iter().find(|e| e.msg.turn == turn && e.msg.role == Role::Tool)?;
+        Some(e.original.as_deref().unwrap_or(&e.msg.content))
+    }
+
     /// Record that the model asked for folded text back. Returns true once the source has
     /// been restored often enough to be exempt from folding.
     pub fn note_restore(&mut self, turn: i64) -> bool {
@@ -286,7 +297,8 @@ impl WorkingContext {
         let mut folded = Vec::with_capacity(targets.len());
         for i in targets {
             let e = &mut self.entries[i];
-            e.msg.content = stub(&e.msg, &e.hash);
+            let stub = stub(&e.msg, &e.hash);
+            e.original = Some(std::mem::replace(&mut e.msg.content, stub));
             e.tokens = message_tokens(&e.msg);
             e.folded = true;
             folded.push(e.msg.turn);

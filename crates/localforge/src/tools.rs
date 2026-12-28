@@ -2,6 +2,7 @@
 //! sandboxed yet, so each one needs approval unless the user opts out.
 
 use anyhow::{Context, Result, bail, ensure};
+use localforge_memory::estimate_tokens;
 use localforge_memory::prefix::ToolSpec;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -199,11 +200,8 @@ impl Tools {
         ensure!(start <= lines.len(), "{path} has only {} lines", lines.len());
         let last = args["end"].as_u64().map_or(usize::MAX, |e| e as usize);
         let end = last.clamp(start, lines.len()).min(start + MAX_LINES - 1);
-        Ok(clip(&format!(
-            "[{path} lines {start}-{end} of {}]\n{}",
-            lines.len(),
-            lines[start - 1..end].join("\n")
-        )))
+        let shown = lines[start - 1..end].join("\n");
+        Ok(clip(&format!("[{path} lines {start}-{end} of {}]\n{shown}", lines.len()), MAX_OUTPUT))
     }
 
     fn list_files(&self, args: &Value) -> Result<String> {
@@ -304,7 +302,7 @@ impl Tools {
         let shown = changed_lines(&old, &new);
         self.allow_edit(&full, &shown)?;
         std::fs::write(&full, if crlf { new.replace('\n', "\r\n") } else { new })?;
-        Ok(clip(&format!("edited {path}. Check that this part now reads as intended:\n{shown}")))
+        Ok(clip(&format!("edited {path}. Check that this part now reads as intended:\n{shown}"), MAX_OUTPUT))
     }
 
     fn run_command(&mut self, args: &Value) -> Result<String> {
@@ -349,7 +347,7 @@ impl Tools {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let text = clip([out.text(), err.text()].join("\n").trim());
+        let text = clip([out.text(), err.text()].join("\n").trim(), MAX_OUTPUT);
         match status {
             Some(s) if s.success() => Ok(format!("[exit 0]\n{text}")),
             Some(s) => bail!("[exit {}]\n{text}", s.code().unwrap_or(-1)),
@@ -466,14 +464,28 @@ fn read_text(path: &Path) -> Result<String> {
 }
 
 /// Keep the start and the end, which is where errors and summaries usually are.
-fn clip(s: &str) -> String {
-    let n = s.chars().count();
-    if n <= MAX_OUTPUT {
+pub fn clip(s: &str, max: usize) -> String {
+    let (n, half) = (s.chars().count(), max / 2);
+    if n <= max {
         return s.to_owned();
     }
-    let head: String = s.chars().take(MAX_OUTPUT / 2).collect();
-    let tail: String = s.chars().skip(n - MAX_OUTPUT / 2).collect();
-    format!("{head}\n[... {} characters left out ...]\n{tail}", n - MAX_OUTPUT)
+    let head: String = s.chars().take(half).collect();
+    let tail: String = s.chars().skip(n - half).collect();
+    format!("{head}\n[... {} characters left out ...]\n{tail}", n - 2 * half)
+}
+
+/// The same with a limit in estimated tokens.
+pub fn clip_tokens(s: &str, max: usize) -> String {
+    let tokens = estimate_tokens(s);
+    if tokens <= max { s.to_owned() } else { clip(s, s.chars().count() * max / tokens) }
+}
+
+/// Whether `part` starts at more than one place in `text`, counting places that overlap.
+fn repeats(text: &str, part: &str) -> bool {
+    text.find(part).is_some_and(|i| {
+        let next = i + part.chars().next().map_or(1, char::len_utf8);
+        text[next..].contains(part)
+    })
 }
 
 /// The edited region of `new` with a few lines around it. Seeing the result lets a model
@@ -492,19 +504,15 @@ fn changed_lines(old: &str, new: &str) -> String {
 /// their indentation, since small models often get that wrong. Never guesses between
 /// several matches.
 fn apply_edit(text: &str, search: &str, replace: &str) -> Result<String> {
-    match text.matches(search).count() {
-        1 => {
-            let at = text.find(search).unwrap_or_default();
-            let before = &text[text[..at].rfind('\n').map_or(0, |i| i + 1)..at];
-            let partly_indented = !before.is_empty() && before.trim().is_empty();
-            ensure!(
-                !partly_indented || search.contains('\n') || !replace.trim_end().contains('\n'),
-                "start the search text at the beginning of its line, with all of its indentation"
-            );
-            return Ok(text.replacen(search, replace, 1));
-        }
-        0 => {}
-        n => bail!("the search text matches {n} places; include more lines"),
+    ensure!(!repeats(text, search), "the search text matches more than one place; include more lines");
+    if let Some(at) = text.find(search) {
+        let before = &text[text[..at].rfind('\n').map_or(0, |i| i + 1)..at];
+        let partly_indented = !before.is_empty() && before.trim().is_empty();
+        ensure!(
+            !partly_indented || search.contains('\n') || !replace.trim_end().contains('\n'),
+            "start the search text at the beginning of its line, with all of its indentation"
+        );
+        return Ok(text.replacen(search, replace, 1));
     }
     let lines: Vec<&str> = text.split('\n').collect();
     let want: Vec<&str> = search.trim_matches('\n').split('\n').map(str::trim).collect();
@@ -615,6 +623,7 @@ mod tests {
         assert_eq!(out, "fn a() {\n    if y {\n        stop();\n    }\n}\n");
         assert!(apply_edit("x\nx\n", "x", "y").is_err());
         assert!(apply_edit("  x\n x\n", "x ", "y").is_err());
+        assert!(apply_edit("x\ny\nx\ny\nx\n", "x\ny\nx\n", "z").is_err(), "two places that overlap");
         let err = apply_edit(src, "if x {\nnope", "z").unwrap_err().to_string();
         assert!(err.contains("line 2"), "{err}");
     }
@@ -649,7 +658,7 @@ mod tests {
     #[test]
     fn long_output_keeps_both_ends() {
         let s = format!("START{}END", "x".repeat(50_000));
-        let c = clip(&s);
+        let c = clip(&s, MAX_OUTPUT);
         assert!(c.starts_with("START") && c.ends_with("END") && c.len() < 13_000);
     }
 

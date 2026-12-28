@@ -5,6 +5,7 @@ use crate::tools::{self, Tools};
 use anyhow::{Context, Result, bail};
 use localforge_memory::context::{Message, Role, SweepPolicy, WorkingContext};
 use localforge_memory::embed::Embedder;
+use localforge_memory::estimate_tokens;
 use localforge_memory::prefix::{self, Prefix, PrefixInput, SharedCore};
 use localforge_memory::recall::{InContext, Recall, RecallOptions};
 use localforge_memory::store::{Anchor, AtomDraft, AtomKind, Scope, Store, Trust, TurnDraft};
@@ -76,6 +77,11 @@ fn read_inside(root: &Path, path: &str) -> Option<String> {
     ok.then(|| std::fs::read_to_string(&real).ok())?
 }
 
+/// There is an AGENTS.md that `build_prefix` had to leave out.
+fn unusable_rules(root: &Path) -> bool {
+    std::fs::symlink_metadata(root.join("AGENTS.md")).is_ok() && read_inside(root, "AGENTS.md").is_none()
+}
+
 /// A note as one quoted string, so its text cannot start a new entry with its own label.
 fn quoted(text: &str) -> String {
     let mut s = json!(text).to_string();
@@ -106,6 +112,9 @@ impl Agent<'_> {
         let prefix = build_prefix(self.tools.root());
         for v in &prefix.volatile {
             (self.log)(format!("warning: '{v}' in the prompt prefix will defeat caching if it changes"));
+        }
+        if unusable_rules(self.tools.root()) {
+            (self.log)("warning: AGENTS.md is not used. It has to be UTF-8 text inside the project, at most 64 KB".into());
         }
         let mut ctx =
             WorkingContext::new(prefix.tokens, SweepPolicy::for_window(self.options.n_ctx));
@@ -181,6 +190,9 @@ impl Agent<'_> {
             } else {
                 (signature, 1)
             };
+            // Many large outputs in one step could fill the window, and the latest step is never
+            // folded. Later outputs get what is left, but always enough to show the outcome.
+            let mut room = self.options.n_ctx / 4;
             for call in &reply.calls {
                 let result = if reply.truncated {
                     // The server may close the JSON of a half-written call, so it can look fine.
@@ -197,6 +209,8 @@ impl Agent<'_> {
                     Ok(t) => (t, false),
                     Err(e) => (format!("ERROR: {e:#}"), true),
                 };
+                let text = tools::clip_tokens(&text, room.max(200));
+                room = room.saturating_sub(estimate_tokens(&text));
                 let target = call.args.as_ref().ok().and_then(|a| tools::target(&call.name, a));
                 (self.log)(format!(
                     "{} {}{}",
@@ -306,7 +320,9 @@ impl Agent<'_> {
                 if ctx.note_restore(turn) {
                     (self.log)(format!("output of turn {turn} is needed often, keeping it from now on"));
                 }
-                Ok(if t.content.contains("[REDACTED]") {
+                Ok(if let Some(text) = ctx.original(turn) {
+                    text.to_owned()
+                } else if t.content.contains("[REDACTED]") {
                     format!("{}\n[parts that looked like secrets were removed, so read the file again before editing it]", t.content)
                 } else {
                     t.content
@@ -373,7 +389,7 @@ impl Agent<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use localforge_memory::embed::HashEmbedder;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -381,7 +397,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     /// Serves canned replies and keeps every request it saw.
-    fn fake_server(replies: Vec<Value>) -> (Client, Arc<Mutex<Vec<Value>>>) {
+    pub(crate) fn fake_server(replies: Vec<Value>) -> (Client, Arc<Mutex<Vec<Value>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -408,18 +424,22 @@ mod tests {
         (Client::new(&url, None, false).unwrap(), seen)
     }
 
-    fn calls(name: &str, args: Value) -> Value {
+    pub(crate) fn calls(name: &str, args: Value) -> Value {
         json!({"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
             {"id": "c", "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}],
             "usage": {"prompt_tokens": 500, "completion_tokens": 5}})
     }
 
-    fn says(text: &str) -> Value {
+    pub(crate) fn says(text: &str) -> Value {
         json!({"choices": [{"finish_reason": "stop", "message": {"content": text}}],
             "usage": {"prompt_tokens": 500, "completion_tokens": 5}})
     }
 
-    fn run(replies: Vec<Value>, dir: &Path, store: &mut Store, max_steps: usize) -> (Result<Outcome>, Vec<Value>) {
+    pub(crate) fn run(replies: Vec<Value>, dir: &Path, store: &mut Store, max_steps: usize) -> (Result<Outcome>, Vec<Value>) {
+        run_in(32_768, replies, dir, store, max_steps)
+    }
+
+    pub(crate) fn run_in(n_ctx: usize, replies: Vec<Value>, dir: &Path, store: &mut Store, max_steps: usize) -> (Result<Outcome>, Vec<Value>) {
         let (client, seen) = fake_server(replies);
         let embedder = HashEmbedder::new(256);
         let mut tools = Tools::new(dir, Box::new(|_| true)).unwrap();
@@ -430,12 +450,22 @@ mod tests {
             tools: &mut tools,
             project: "p".into(),
             session: "s".into(),
-            options: Options { model: "m".into(), n_ctx: 32_768, max_steps, max_output: 512, temperature: 0.0 },
+            options: Options { model: "m".into(), n_ctx, max_steps, max_output: 512, temperature: 0.0 },
             log: Box::new(|_| {}),
         }
         .run("make the greeting say goodbye");
         let seen = seen.lock().unwrap().clone();
         (out, seen)
+    }
+
+    #[test]
+    fn an_unusable_rules_file_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!unusable_rules(dir.path()));
+        for (text, unusable) in [(b"be kind".to_vec(), false), (vec![b'x'; 70_000], true), (vec![0xff, 0xfe], true)] {
+            std::fs::write(dir.path().join("AGENTS.md"), text).unwrap();
+            assert_eq!(unusable_rules(dir.path()), unusable);
+        }
     }
 
     #[test]
@@ -749,7 +779,7 @@ mod long_session_tests {
     }
 
     #[test]
-    fn restored_text_says_when_something_was_removed() {
+    fn restored_text_is_exact_although_the_ledger_is_redacted() {
         let (dir, mut store) = setup(0, 0);
         std::fs::write(dir.path().join("env.sh"), "DB_PASSWORD=hunter2hunter2\n").unwrap();
         let (_, sent) = scripted(dir.path(), &mut store, 32_768, 1.0, |n, _| match n {
@@ -757,7 +787,8 @@ mod long_session_tests {
             1 => Some(("restore_turn", json!({"turn": 3}))),
             _ => None,
         });
-        assert!(text(&sent[2][5]).contains("were removed"), "{}", text(&sent[2][5]));
+        assert!(text(&sent[2][5]).contains("hunter2hunter2"), "{}", text(&sent[2][5]));
+        assert!(store.turn("s", 3).unwrap().content.ends_with("DB_PASSWORD=[REDACTED]"));
     }
 
     #[test]
