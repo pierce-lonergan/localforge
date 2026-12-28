@@ -31,8 +31,8 @@ pub fn guard(command: &[std::ffi::OsString]) -> Result<()> {
             std::process::exit(status.code().unwrap_or(1));
         }
         if closed.recv_timeout(Duration::from_millis(200)).is_ok() {
-            let _ = server.kill();
-            let _ = server.wait();
+            // It may be a wrapper script that started the real server.
+            crate::tools::stop_tree(&mut server);
             return Ok(());
         }
     }

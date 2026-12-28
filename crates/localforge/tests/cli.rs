@@ -37,16 +37,31 @@ fn tiny_model() -> Vec<u8> {
     b
 }
 
+/// A script that starts `bin` as a second process, as some installers set up.
+fn wrapper(dir: &Path, bin: &Path) -> std::path::PathBuf {
+    let (name, text) = if cfg!(windows) {
+        ("server.cmd", format!("@\"{}\" %*\r\n", bin.display()))
+    } else {
+        ("server.sh", format!("#!/bin/sh\n\"{}\" \"$@\"\nexit $?\n", bin.display()))
+    };
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    path
+}
+
 #[test]
 fn the_model_server_stops_when_localforge_is_killed_or_done() {
     let mut launches = Vec::new();
-    for kill in [true, false] {
+    for (kill, wrapped) in [(true, false), (false, false), (true, true), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("m.gguf");
         std::fs::write(&model, tiny_model()).unwrap();
         // Writes its port next to the model, and exits by itself after 60 s.
         let bin = Path::new(env!("CARGO_BIN_EXE_localforge")).parent().unwrap();
         let bin = bin.join("examples").join(format!("stand_in_server{}", std::env::consts::EXE_SUFFIX));
+        let bin = if wrapped { wrapper(dir.path(), &bin) } else { bin };
         let mut c = localforge(dir.path());
         if !kill {
             c.env("STAND_IN_REFUSES", "1"); // the run ends with an error right away
@@ -72,7 +87,7 @@ fn the_model_server_stops_when_localforge_is_killed_or_done() {
         assert!(dir.path().join("localforge/projects").is_dir(), "the notes went to the user's own data folder");
         let ended = Instant::now();
         while up() {
-            assert!(ended.elapsed() < Duration::from_secs(10), "the server is still running (kill: {kill})");
+            assert!(ended.elapsed() < Duration::from_secs(10), "the server is still running (kill: {kill}, wrapped: {wrapped})");
             std::thread::sleep(Duration::from_millis(100));
         }
         launches.push(std::fs::read_to_string(dir.path().join("launch")).unwrap());

@@ -423,7 +423,7 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> Output {
 }
 
 /// Stop a command and everything it started.
-fn stop_tree(child: &mut std::process::Child) {
+pub fn stop_tree(child: &mut std::process::Child) {
     if cfg!(windows) {
         let _ = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &child.id().to_string()])
