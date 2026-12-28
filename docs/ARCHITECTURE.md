@@ -21,13 +21,13 @@ These pull in opposite directions, because removing old text changes the prompt.
 
 ### Tier 0: fixed prefix
 
-The prefix is built once per session. Tools are ordered by a fixed id, JSON keys are sorted, and line endings are normalized, so the same input always gives the same bytes. If the text contains something like a clock time or a UUID, the agent prints a warning. An `AGENTS.md` over 64 KB, or one that links outside the project, is not used, and the agent says so.
+The prefix is built once per session. Tools are ordered by a fixed id, JSON keys are sorted, and line endings are normalized, so the same input always gives the same bytes. If the text contains a date with a time, or a UUID, the agent prints a warning. An `AGENTS.md` over 64 KB, or one that links outside the project, is not used, and the agent says so.
 
 ### Tier 1: working context
 
 Messages are only ever added at the end. Notes found in memory go into the user's message, not the system prompt.
 
-Old tool output is counted as dead once it is six steps old. Each step, the dead tokens add to a running cost. When that cost reaches the price of re-reading the text that would follow a sweep, and at least 6,000 tokens are dead, all dead output is folded in one batch. A sweep also happens when the prompt passes 75% of the window or 32K tokens, whichever is smaller, and at least 4,000 tokens are dead (less in a small window). These limits are starting values, not calibrated ones, and the method is a heuristic with no proven bound.
+Old tool output is counted as dead once it is six steps old. Each step, the dead tokens add to a running cost. When that cost reaches the price of re-reading the text that would follow a sweep, and at least 6,000 tokens are dead, all dead output is folded in one batch. A sweep also happens when at least 4,000 tokens are dead (less in a small window) and the prompt passes 75% of the window, 32K tokens, or 90% of what is left after the reply, whichever is smallest. These limits are starting values, not calibrated ones, and the method is a heuristic with no proven bound.
 
 If the prompt still does not fit, everything before the latest step is folded. Short errors, and output the model keeps asking for, go last.
 
@@ -48,7 +48,7 @@ Recall works in four steps:
 3. Skip notes that the context already covers. A note is covered only when a visible note has the same words in the same order and is at least as trusted. Case, punctuation and articles do not count.
 4. Take the best match, then fill what is left of a small token budget, balancing relevance against variety.
 
-Replaced notes keep an end date and a link to their replacement. Nothing is deleted.
+Replaced notes keep an end date and a link to their replacement. Nothing is deleted. So far only the library can replace a note. There is no command or tool for it, so a corrected note is added next to the old one.
 
 ### Trust
 

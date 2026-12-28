@@ -323,11 +323,12 @@ fn message_tokens(m: &Message) -> usize {
 }
 
 fn stub(m: &Message, hash: &blake3::Hash) -> String {
+    // A command can have several lines, but the marker is one line.
+    let target = m.target.as_deref().unwrap_or("-").split_whitespace().collect::<Vec<_>>().join(" ");
     format!(
-        "[FOLDED turn={} tool={} target={} lines={} sha={} -> call restore_turn({}) for the exact text]",
+        "[FOLDED turn={} tool={} target={target} lines={} sha={} -> call restore_turn({}) for the exact text]",
         m.turn,
         m.tool.as_deref().unwrap_or("-"),
-        m.target.as_deref().unwrap_or("-"),
         m.content.lines().count(),
         &hash.to_hex()[..8],
         m.turn
@@ -391,7 +392,7 @@ mod tests {
     #[test]
     fn errors_and_recent_output_survive_and_stubs_point_back() {
         let mut ctx = WorkingContext::new(0, SweepPolicy::for_window(65_536));
-        step(&mut ctx, 0, "a", &body(0, 900));
+        step(&mut ctx, 0, "cd a\ncargo test", &body(0, 900));
         let mut err = Message::new(99, Role::Tool, body(77, 900));
         err.is_error = true;
         ctx.push(err);
@@ -399,7 +400,7 @@ mod tests {
         let report = ctx.emergency_sweep().unwrap();
         assert_eq!(report.folded, [1]);
         let text: Vec<_> = ctx.messages().map(|m| m.content.as_str()).collect();
-        assert!(text[1].contains("restore_turn(1)") && text[1].contains("target=a"));
+        assert!(text[1].contains("restore_turn(1)") && text[1].contains("target=cd a cargo test lines="));
         assert!(text[2].starts_with("000077") && text[4].starts_with("000001"));
     }
 
