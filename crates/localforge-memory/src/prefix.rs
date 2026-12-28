@@ -118,7 +118,8 @@ fn cap_index(text: &str) -> String {
     let mut out = String::new();
     for (i, line) in text.lines().enumerate() {
         if i >= MAX_INDEX_LINES || out.len() + line.len() + 1 > MAX_INDEX_BYTES {
-            out.push_str("[index truncated: use memory_recall for the rest]");
+            // `memory_recall` searches notes, not this text, so do not send the model there.
+            out.push_str("[index truncated]");
             return out;
         }
         out.push_str(line);
@@ -189,6 +190,6 @@ mod tests {
         });
         assert_eq!(p.volatile, ["2026-12-28T10:15:00"]);
         assert!(p.system.lines().count() < MAX_INDEX_LINES + 10);
-        assert!(p.system.contains("index truncated"));
+        assert!(p.system.ends_with("\n[index truncated]"));
     }
 }

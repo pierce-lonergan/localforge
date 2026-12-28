@@ -136,7 +136,7 @@ pub struct WorkingContext {
     force: bool,
 }
 
-/// After this many restores of one tool and target, it is never folded again.
+/// After this many restores of one tool and target, it is folded only as a last resort.
 const RESTORE_LIMIT: u32 = 2;
 
 /// Errors up to this size stay in view until space runs out. Longer ones are mostly build

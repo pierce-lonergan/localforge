@@ -58,7 +58,7 @@ pub struct Outcome {
     pub totals: Totals,
 }
 
-/// Build the fixed prefix for a project from its AGENTS.md and any shared group memory.
+/// Build the fixed prefix for a project from its AGENTS.md.
 pub fn build_prefix(root: &Path) -> Prefix {
     prefix::build(PrefixInput {
         preamble: PREAMBLE.into(),
