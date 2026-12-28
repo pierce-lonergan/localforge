@@ -478,16 +478,25 @@ pub fn shorten(s: &str, tokens: usize) -> String {
     clip_tokens(&clip(s, MAX_OUTPUT), tokens)
 }
 
-/// Keep the start and the end, which is where errors and summaries usually are. The result is
-/// not longer than `max`, so restored text is not cut a second time.
+/// Keep the start and the end, which is where errors and summaries usually are. The result
+/// is at most `max` characters with its marker, so the same limit does not cut it again.
 fn clip(s: &str, max: usize) -> String {
-    let (n, half) = (s.chars().count(), max.saturating_sub(60) / 2);
+    const MARKER: usize = 80;
+    let (n, half) = (s.chars().count(), max.saturating_sub(MARKER) / 2);
     if n <= max {
         return s.to_owned();
     }
     let head: String = s.chars().take(half).collect();
+    let middle: String = s.chars().skip(half).take(n - 2 * half).collect();
     let tail: String = s.chars().skip(n - half).collect();
-    format!("{head}\n[... {} characters left out ...]\n{tail}", n - 2 * half)
+    // An earlier cut left its marker in the middle. What it left out is missing here too.
+    let count = middle.lines().filter_map(left_out).fold(n - 2 * half, usize::saturating_add);
+    format!("{head}\n[... {count} characters left out ...]\n{tail}")
+}
+
+/// The number in a marker like the one `clip` writes.
+fn left_out(line: &str) -> Option<usize> {
+    line.strip_prefix("[... ")?.strip_suffix(" left out ...]")?.split(' ').next()?.parse().ok()
 }
 
 /// The same with a limit in estimated tokens.
@@ -686,6 +695,26 @@ mod tests {
         let s = format!("START{}END", "x".repeat(50_000));
         let c = clip(&s, MAX_OUTPUT);
         assert!(c.starts_with("START") && c.ends_with("END") && c.len() < 13_000);
+    }
+
+    #[test]
+    fn a_text_that_is_cut_again_still_says_how_much_is_missing() {
+        let number = |s: &str| -> usize {
+            let at = s.find("[... ").unwrap() + 5;
+            s[at..].split(' ').next().unwrap().parse().unwrap()
+        };
+        let mut ends = Ends::default();
+        ends.push(&vec![b'x'; 2_000_000]);
+        let out = Output { ends: Arc::new(Mutex::new(ends)), done: std::sync::mpsc::channel().1 };
+        let first = clip(&out.text(), MAX_OUTPUT);
+        let second = clip_tokens(&format!("[exit 0]\n{first}"), 2000);
+        for (s, max) in [(&first, MAX_OUTPUT), (&second, 7000)] {
+            let (left_out, shown) = (number(s), s.matches('x').count());
+            assert!(s.len() <= max && (left_out + shown).abs_diff(2_000_000) < 100, "{left_out} + {shown}");
+        }
+        assert_eq!(clip_tokens(&second, 2000), second, "a restored text is cut again");
+        let fake = format!("[... {} characters left out ...]\n", usize::MAX).repeat(1000);
+        assert!(clip(&fake, MAX_OUTPUT).len() <= MAX_OUTPUT);
     }
 
     #[test]
