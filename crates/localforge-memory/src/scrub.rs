@@ -15,6 +15,8 @@ static TOKENS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\bhf_[A-Za-z0-9]{20,}\b",
         r"\bxox[abposr]-[A-Za-z0-9\-]{10,}",
         r"\bAIza[0-9A-Za-z_\-]{35}",
+        r"\bglpat-[A-Za-z0-9_\-]{20,}",
+        r"\bhttps://hooks\.slack\.com/services/[A-Za-z0-9/]{20,}",
         r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
     ]
     .iter()
@@ -25,15 +27,35 @@ static TOKENS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// Patterns where group 1 is kept and the secret after it is replaced.
 static KEYED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r"(?i)(\bauthorization\s*:\s*(?:bearer|basic)\s+)[A-Za-z0-9_\-+/=.]{8,}",
+        r"(?i)(\bauthorization\s*:\s*(?:bearer|basic|token)\s+)[A-Za-z0-9_\-+/=.]{8,}",
         r"(\b[a-z][a-z0-9+.\-]*://[^\s/:@]+:)[^\s/@]+@",
         r#"(?i)(\b[a-z0-9_\-]*(?:api[_-]?key|secret|token|passwd|password)["']?\s*[:=]\s*["'])[^"'\s]{8,}"#,
-        r"(?m)(^\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)[A-Z0-9_]*=)[^\s]{6,}",
+        // Any value under a name that ends in PASSWORD or SECRET, as in a .env file.
+        r#"(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET)=)[^\s\\"'$({<]{6,}"#,
     ]
     .iter()
     .map(|p| Regex::new(p).expect("static pattern"))
     .collect()
 });
+
+/// A name that suggests a secret, then a value. Tool calls are stored as JSON text, so the
+/// quotes around the value may be escaped. `is_secret_value` decides on the value.
+static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)((?:\b|--)[a-z0-9_\-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|encryption[_-]?key|secret|token|passwd|password|pwd)[\\"']*\s*[:=]\s*[\\"']*)([^\s"'\\;,]{8,})"#,
+    )
+    .expect("static pattern")
+});
+
+/// Has a letter and a digit, and does not read as code such as `env.API_KEY2` or `f(x1)`.
+fn is_secret_value(v: &str) -> bool {
+    let path = v.split(['.', ':']).filter(|p| !p.is_empty()).count() > 1
+        && v.split(['.', ':']).all(|p| p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !p.starts_with(|c: char| c.is_ascii_digit()));
+    v.bytes().any(|b| b.is_ascii_digit())
+        && v.bytes().any(|b| b.is_ascii_alphabetic())
+        && !v.contains(['(', '[', '{', '<', '$'])
+        && !path
+}
 
 static CANDIDATE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b[A-Za-z0-9+_\-]{32,}={0,2}").expect("static pattern"));
@@ -62,6 +84,15 @@ pub fn scrub(text: &str) -> (String, usize) {
             })
             .into_owned();
     }
+    out = NAMED
+        .replace_all(&out, |c: &Captures| {
+            if c[0].contains(MASK) || !is_secret_value(&c[2]) {
+                return c[0].to_owned();
+            }
+            hits += 1;
+            format!("{}{MASK}", &c[1])
+        })
+        .into_owned();
     out = CANDIDATE
         .replace_all(&out, |c: &Captures| {
             if looks_random(&c[0]) {
@@ -81,7 +112,10 @@ fn looks_random(s: &str) -> bool {
     let digits = s.bytes().filter(u8::is_ascii_digit).count();
     let upper = s.bytes().any(|b| b.is_ascii_uppercase());
     let lower = s.bytes().any(|b| b.is_ascii_lowercase());
-    digits >= 3 && upper && lower && entropy(s) >= 4.2
+    // Words in a long CamelCase name make long runs of small letters. Random text does not.
+    let runs = s.split(|c: char| !c.is_ascii_lowercase()).filter(|r| !r.is_empty());
+    let (n, letters) = runs.fold((0, 0), |(n, l), r| (n + 1, l + r.len()));
+    digits >= 3 && upper && lower && letters * 2 <= n * 5 && entropy(s) >= 4.2
 }
 
 fn entropy(s: &str) -> f64 {
@@ -141,6 +175,40 @@ mod tests {
             "password: String,",
             "fn a_very_long_snake_case_function_name_for_testing_1234() {}",
             sha.as_str(),
+        ] {
+            assert_eq!(scrub(text), (text.to_owned(), 0));
+        }
+    }
+
+    #[test]
+    fn finds_secrets_in_every_form_the_ledger_stores() {
+        for text in [
+            r#"{"arguments":"{\"replace\":\"DB_HOST=x\\nDB_PASSWORD=correcthorse99\\n\"}"}"#,
+            r#"{"arguments":"{\"replace\":\"api_key = \\\"correcthorse99\\\"\"}"}"#,
+            "app.env:1: DB_PASSWORD=correcthorse99",
+            "password: correcthorse99",
+            "SECRET_KEY = 'correcthorse99'",
+            "Server=db;User=a;Pwd=correcthorse99;",
+            "Authorization: token correcthorse99",
+            "X-Api-Key: correcthorse99",
+            "tool --password=correcthorse99",
+        ] {
+            let (out, hits) = scrub(text);
+            assert!(hits == 1 && !out.contains("correcthorse99"), "{out}");
+        }
+        assert!(!scrub(&fake("glpat-", 20)).0.contains("aB3d"));
+    }
+
+    #[test]
+    fn leaves_ordinary_settings_alone() {
+        for text in [
+            "MAX_TOKENS=100000",
+            "KEYBOARD_LAYOUT=default",
+            "TOKENIZER_PATH=models/tok.json",
+            "PRIMARY_KEY=customer_id",
+            "const API_KEY = process.env.API_KEY2;",
+            "password = os.environ[\"DB_PASSWORD1\"]",
+            "AbstractSingletonProxyFactoryBean2Test3Impl4Cases",
         ] {
             assert_eq!(scrub(text), (text.to_owned(), 0));
         }

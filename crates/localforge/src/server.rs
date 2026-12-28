@@ -98,6 +98,10 @@ impl Server {
                 bail!("llama-server stopped early ({status}). Last log lines:\n{tail}");
             }
             if self.client.healthy() {
+                ensure!(
+                    self.client.server_knows_key()?,
+                    "something other than llama-server answered on its port"
+                );
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(250));
@@ -117,12 +121,15 @@ impl Drop for Server {
 /// Look for llama-server: explicit path, then PATH, then the copy inside Ollama.
 pub fn find_binary(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        return p.is_file().then(|| p.to_owned());
+        // A bare name would be searched for on PATH instead of using the file that was checked.
+        return std::path::absolute(p).ok().filter(|p| p.is_file());
     }
     let exe = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
     let on_path = std::env::var_os("PATH")
         .into_iter()
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        // An empty or relative entry means the current folder, which may be an untrusted project.
+        .filter(|d| d.is_absolute())
         .map(|d| d.join(&exe));
     let ollama = std::env::var_os("LOCALAPPDATA")
         .map(|d| Path::new(&d).join("Programs/Ollama/lib/ollama").join(&exe));
@@ -136,4 +143,52 @@ fn cuda_backend(bin: &Path) -> Option<PathBuf> {
         .iter()
         .map(|v| dir.join(v).join("ggml-cuda.dll"))
         .find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in for a llama-server that lost its port and has not exited yet, while
+    /// another program answers there.
+    #[test]
+    fn an_impostor_on_the_port_is_refused() {
+        use std::io::{Read, Write};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || for s in l.incoming() {
+            let mut s = s.unwrap();
+            let _ = s.read(&mut [0; 4096]);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
+        });
+        let (shell, nap) = if cfg!(windows) { ("powershell", ["-Command", "Start-Sleep 20"]) } else { ("sh", ["-c", "sleep 20"]) };
+        let child = Command::new(shell).args(nap).spawn().unwrap();
+        let client = Client::new(&url, Some("right".into()), false).unwrap();
+        let mut server = Server { child, client };
+        assert!(server.wait_ready(Duration::from_secs(5), Path::new("none")).is_err());
+    }
+
+    #[test]
+    #[ignore = "started by the_current_folder_is_not_searched_for_llama_server"]
+    fn print_found_server() {
+        println!("FOUND={:?}", find_binary(None));
+    }
+
+    #[test]
+    fn the_current_folder_is_not_searched_for_llama_server() {
+        let (repo, empty) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(repo.path().join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)), "x").unwrap();
+        for entry in ["", "."] {
+            let path = std::env::join_paths([empty.path().as_os_str(), std::ffi::OsStr::new(entry)]).unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::tests::print_found_server", "--ignored", "--nocapture"])
+                .current_dir(repo.path())
+                .env("PATH", path)
+                .env("LOCALAPPDATA", empty.path())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains("FOUND=None"), "PATH entry {entry:?}: {text}");
+        }
+    }
 }

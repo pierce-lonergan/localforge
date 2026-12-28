@@ -66,6 +66,10 @@ impl Shape {
         let default = width / heads.iter().copied().max().unwrap_or(1).max(1);
         let k = g.int("attention.key_length").unwrap_or(default);
         let v = g.int("attention.value_length").unwrap_or(default);
+        ensure!(
+            heads.iter().chain(&kv).chain([&k, &v]).all(|&n| n <= 1 << 16),
+            "the attention sizes in the model are not plausible"
+        );
         Ok(Self {
             block_bytes: g.block_bytes.clone(),
             other_bytes: g.other_bytes,
@@ -77,7 +81,7 @@ impl Shape {
             sliding: None,
             needs_checkpoints: g.int("attention.sliding_window").unwrap_or(0) > 0
                 || g.meta.keys().any(|k| k.contains(".ssm.") || k.contains("recurrent")),
-            max_ctx: g.int("context_length").unwrap_or(u64::MAX),
+            max_ctx: g.int("context_length").filter(|&n| n > 0).unwrap_or(u64::MAX),
         })
     }
 
@@ -122,14 +126,14 @@ impl Plan {
         let ctx = ctx.min(shape.max_ctx);
         let layers = shape.block_bytes.len();
         let budget = free_vram.saturating_sub(COMPUTE + HEADROOM);
-        let cost = |i: usize| shape.block_bytes[i] + shape.kv_bytes(i, ctx);
+        let cost = |i: usize| shape.block_bytes[i].saturating_add(shape.kv_bytes(i, ctx));
         // llama.cpp counts the output head as the last layer, so `-ngl N` is the head and
         // the last N-1 layers.
         let (mut used, mut on_gpu) = (0u64, 0usize);
         if shape.head_bytes <= budget {
             used = shape.head_bytes;
             on_gpu = 1;
-            while on_gpu <= layers && used + cost(layers - on_gpu) <= budget {
+            while on_gpu <= layers && used.saturating_add(cost(layers - on_gpu)) <= budget {
                 used += cost(layers - on_gpu);
                 on_gpu += 1;
             }
@@ -142,7 +146,7 @@ impl Plan {
             vram: if on_gpu > 0 { used + COMPUTE } else { 0 },
             // The input embeddings stay in RAM whatever `-ngl` says.
             cpu_weights: blocks_on_cpu + shape.other_bytes,
-            kv: (0..layers).map(|i| shape.kv_bytes(i, ctx)).sum(),
+            kv: (0..layers).fold(0, |n, i| shape.kv_bytes(i, ctx).saturating_add(n)),
             needs_checkpoints: shape.needs_checkpoints,
         }
     }
@@ -264,5 +268,25 @@ mod tests {
             assert!(real <= p.vram, "-ngl {}: plans {}, uses {}", p.gpu_layers, gib(p.vram), gib(real));
             assert!(real + HEADROOM <= free, "-ngl {} with {} free uses {}", p.gpu_layers, gib(free), gib(real));
         }
+    }
+
+    #[test]
+    fn hostile_header_values_are_refused_or_ignored() {
+        use crate::gguf::Meta;
+        let shape = |heads: u64, key: u64, ctx: u64| {
+            let meta = [("t.block_count", 2), ("t.attention.head_count", heads), ("t.attention.key_length", key), ("t.context_length", ctx)];
+            Shape::from_gguf(&Gguf {
+                arch: "t".into(),
+                meta: meta.map(|(k, v)| (k.to_string(), Meta::Int(v))).into(),
+                block_bytes: vec![32, 32],
+                other_bytes: 0,
+                head_bytes: 0,
+            })
+        };
+        for (heads, key) in [(1 << 40, 1 << 40), (1 << 32, 1 << 31), (8, u64::MAX)] {
+            assert!(shape(heads, key, 4096).is_err(), "accepted {heads} heads of {key}");
+        }
+        assert_eq!(Plan::new(&shape(8, 128, 0).unwrap(), 8 * GIB, 32_768).ctx, 32_768);
+        assert_eq!(Plan::new(&shape(8, 128, 4096).unwrap(), 8 * GIB, 32_768).ctx, 4096);
     }
 }

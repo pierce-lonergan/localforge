@@ -28,7 +28,33 @@ const PS_BEFORE: &str = "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::
 const PS_AFTER: &str = "$ok = $?; $c = $LASTEXITCODE; if (-not $ok) { if ($c) { exit $c }; \
     if ($c -eq 0 -and \"$($Error[0].FullyQualifiedErrorId)\" -like 'NativeCommandError*') { exit 0 }; exit 1 }";
 
-pub type Approver = Box<dyn FnMut(&str) -> bool>;
+/// Something the user has to allow first.
+pub enum Ask<'a> {
+    Command(&'a str),
+    /// An edit to a file that other programs run or trust without asking.
+    Edit { path: &'a str, text: &'a str },
+}
+
+pub type Approver = Box<dyn FnMut(Ask) -> bool>;
+
+/// Editors, git hooks, cargo and later LocalForge sessions act on these by themselves.
+fn acts_by_itself(rel: &str) -> bool {
+    const DIRS: &[&str] = &[".vscode", ".idea", ".husky", ".githooks", ".cargo", ".github", ".devcontainer"];
+    let rel = rel.to_lowercase();
+    let name = rel.rsplit('/').next().unwrap_or_default();
+    matches!(name, "agents.md" | ".envrc" | "build.rs") || rel.split('/').any(|c| DIRS.contains(&c))
+}
+
+/// Names Windows keeps for devices. Git and many programs cannot open such a file.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim().to_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|p| {
+            stem.strip_prefix(p).is_some_and(|n| {
+                n.chars().count() == 1 && n.chars().all(|c| "123456789\u{b9}\u{b2}\u{b3}".contains(c))
+            })
+        })
+}
 
 pub struct Tools {
     root: PathBuf,
@@ -75,11 +101,19 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 /// The argument that says what a call acted on.
-pub fn target(args: &Value) -> Option<String> {
-    ["path", "command", "text", "query", "name"]
-        .iter()
-        .find_map(|k| args[*k].as_str())
-        .map(|s| s.chars().take(120).collect())
+pub fn target(tool: &str, args: &Value) -> Option<String> {
+    let key = match tool {
+        "run_command" => "command",
+        "search" => "text",
+        "memory_recall" => "query",
+        "memory_save" => "content",
+        "code_query" => "name",
+        _ => "path",
+    };
+    // Scrub first: a secret cut in half no longer looks like one.
+    let s = localforge_memory::scrub::scrub(args[key].as_str()?).0;
+    let n = s.chars().count();
+    Some(if n <= 120 { s } else { format!("{}... [{n} characters]", s.chars().take(120).collect::<String>()) })
 }
 
 pub fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -121,6 +155,7 @@ impl Tools {
                     let n = n.to_string_lossy();
                     // Windows treats "a:b", "a." and "a " as other names for "a".
                     ensure!(!n.contains(':') && !n.ends_with(['.', ' ']), "invalid path: {path}");
+                    ensure!(!(cfg!(windows) && write && is_device_name(&n)), "{path} is a reserved name on Windows");
                 }
                 Component::CurDir => {}
                 _ => bail!("{outside}: {path}"),
@@ -137,10 +172,16 @@ impl Tools {
         let rest = full.strip_prefix(existing)?;
         let real = if rest.as_os_str().is_empty() { real } else { real.join(rest) };
         if write {
-            let first = real.strip_prefix(&self.root)?.components().next();
-            let first = first.map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+            let rel = real.strip_prefix(&self.root)?;
+            let names: Vec<String> =
+                rel.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+            // Git also treats a plain folder with a HEAD file as a repository, and a
+            // repository's config can name programs to run.
+            let in_repo = rel.ancestors().skip(1).any(|d| self.root.join(d).join("HEAD").is_file());
             ensure!(
-                !matches!(first.as_deref(), None | Some(".git" | ".localforge")),
+                !in_repo
+                    && names.last().is_some_and(|n| n != "head")
+                    && !names.iter().any(|n| n == ".git" || n == ".localforge"),
                 "{path} is protected"
             );
         }
@@ -233,12 +274,22 @@ impl Tools {
         Ok(true)
     }
 
-    fn edit_file(&self, args: &Value) -> Result<String> {
+    fn allow_edit(&mut self, full: &Path, text: &str) -> Result<()> {
+        let path = self.relative(full);
+        ensure!(
+            !acts_by_itself(&path) || (self.approve)(Ask::Edit { path: &path, text }),
+            "the user declined this edit"
+        );
+        Ok(())
+    }
+
+    fn edit_file(&mut self, args: &Value) -> Result<String> {
         let path = arg(args, "path")?;
         let (search, replace) = (arg(args, "search")?, arg(args, "replace")?);
         let full = self.resolve(path, true)?;
         if search.trim().is_empty() {
             ensure!(!full.exists(), "{path} already exists; put the text to replace in 'search'");
+            self.allow_edit(&full, replace)?;
             if let Some(dir) = full.parent() {
                 std::fs::create_dir_all(dir)?;
             }
@@ -251,13 +302,14 @@ impl Tools {
         let old = unix(&old);
         let new = apply_edit(&old, &unix(search), &unix(replace))?;
         let shown = changed_lines(&old, &new);
+        self.allow_edit(&full, &shown)?;
         std::fs::write(&full, if crlf { new.replace('\n', "\r\n") } else { new })?;
         Ok(clip(&format!("edited {path}. Check that this part now reads as intended:\n{shown}")))
     }
 
     fn run_command(&mut self, args: &Value) -> Result<String> {
         let command = arg(args, "command")?;
-        if !(self.approve)(command) {
+        if !(self.approve)(Ask::Command(command)) {
             bail!("the user declined this command");
         }
         let mut cmd = if cfg!(windows) {
@@ -699,5 +751,73 @@ mod tests {
         assert!(list.lines().last().unwrap().starts_with("[stopped at 300 files"), "{list}");
         let hits = call(&mut t, "search", json!({"text": "needle"})).unwrap();
         assert!(hits.lines().last().unwrap().starts_with("[stopped at 60 matches"), "{hits}");
+    }
+
+    fn create(t: &mut Tools, path: &str) -> Result<String> {
+        call(t, "edit_file", json!({"path": path, "search": "", "replace": "x"}))
+    }
+
+    #[test]
+    fn git_folders_are_protected_at_any_depth() {
+        let (mut t, d) = tools(true);
+        std::fs::create_dir_all(d.path().join("sub")).unwrap();
+        std::fs::write(d.path().join("sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        std::fs::create_dir_all(d.path().join("fixture.git")).unwrap();
+        std::fs::write(d.path().join("fixture.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        for p in ["docs/.git/config", "docs/.GIT/HEAD", "a/b/.localforge/x", "docs/HEAD", "fixture.git/config"] {
+            assert!(create(&mut t, p).is_err(), "wrote {p}");
+        }
+        let edit = json!({"path": "sub/.git", "search": "../.git/modules/sub", "replace": "../fake"});
+        assert!(call(&mut t, "edit_file", edit).is_err(), "repointed a submodule");
+        assert!(create(&mut t, "docs/header.md").is_ok() && create(&mut t, ".gitattributes").is_ok());
+    }
+
+    #[test]
+    fn files_that_act_by_themselves_need_approval() {
+        let (mut no, _d) = tools(false);
+        for p in ["AGENTS.md", "agents.MD", ".vscode/tasks.json", "web/.husky/pre-commit", ".cargo/config.toml", ".envrc", "build.rs", ".github/workflows/ci.yml"] {
+            assert!(create(&mut no, p).is_err(), "wrote {p} without approval");
+        }
+        assert!(create(&mut no, "src/lib.rs").is_ok());
+        assert!(create(&mut tools(true).0, "AGENTS.md").is_ok());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn device_names_are_refused() {
+        let (mut t, _d) = tools(true);
+        for p in ["NUL", "con.txt", "src/aux.rs", "COM1", "LPT\u{b9}", "CONIN$"] {
+            assert!(create(&mut t, p).is_err(), "created {p}");
+        }
+        for p in ["console.txt", "com10", "null.rs", "auxiliary.rs"] {
+            assert!(create(&mut t, p).is_ok(), "refused {p}");
+        }
+    }
+
+    fn memory() -> u64 {
+        let pid = sysinfo::get_current_pid().unwrap();
+        let mut s = sysinfo::System::new();
+        s.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        s.process(pid).map_or(0, |p| p.memory())
+    }
+
+    #[test]
+    fn endless_output_does_not_fill_memory() {
+        let (mut t, _d) = tools(true);
+        let command = if cfg!(windows) {
+            "$b = [byte[]](,120 * 1048576); $o = [Console]::OpenStandardOutput(); 1..300 | % { $o.Write($b, 0, $b.Length) }"
+        } else {
+            "head -c 314572800 /dev/zero | tr '\\0' x"
+        };
+        let before = memory();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let peak = done.clone();
+        std::thread::spawn(move || loop {
+            peak.fetch_max(memory(), std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(5));
+        });
+        assert!(call(&mut t, "run_command", json!({"command": command})).unwrap().len() < 13_000);
+        let grown = done.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(before);
+        assert!(grown < 128 << 20, "grew by {} MiB", grown >> 20);
     }
 }

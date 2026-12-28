@@ -161,22 +161,58 @@ fn embedder() -> HashEmbedder {
     HashEmbedder::new(256)
 }
 
+/// Where this user's notes live. Not in the project, because a cloned repository could
+/// bring its own database with notes that claim to be the user's.
+fn data_dir() -> Result<PathBuf> {
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else {
+        var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share")))
+    };
+    Ok(base.context("no user data folder: set LOCALAPPDATA or HOME")?.join("localforge"))
+}
+
 fn open_store(root: &Path, e: &dyn Embedder) -> Result<Store> {
-    let dir = root.join(".localforge");
-    std::fs::create_dir_all(&dir)?;
-    // Keep the database out of the project's own git history.
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        std::fs::write(ignore, "*\n")?;
-    }
-    Ok(Store::open(&dir.join("localforge.db"), e)?)
+    let id = localforge_memory::store::workspace_id(&root.canonicalize()?);
+    Ok(Store::open(&data_dir()?.join("projects").join(id).join("localforge.db"), e)?)
+}
+
+/// Untrusted text for the terminal, without anything that moves the cursor, hides text or
+/// reorders it.
+fn safe(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => '\u{fffd}',
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+            c => c,
+        })
+        .collect()
+}
+
+/// The same on a single line of limited length.
+fn safe_line(s: &str) -> String {
+    let s = safe(s).replace(['\n', '\t'], " ");
+    if s.chars().count() <= 300 { s } else { s.chars().take(300).chain("...".chars()).collect() }
 }
 
 fn project_name(root: &Path) -> String {
     root.file_name().map_or("root".into(), |n| n.to_string_lossy().into_owned())
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match start() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {}", safe(&format!("{e:?}")));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn start() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == server::GUARD) {
         return server::guard(&args[1..]);
@@ -209,11 +245,11 @@ fn main() -> Result<()> {
                 project: project_name(&root),
                 session: format!("{}-{}", started.as_millis(), std::process::id()),
                 options: agent::Options { model: model.model, n_ctx, max_steps, max_output, temperature },
-                log: Box::new(|line| eprintln!("  {line}")),
+                log: Box::new(|line| eprintln!("  {}", safe_line(&line))),
             }
             .run(&task)?;
             let t = out.totals;
-            println!("{}", out.answer);
+            println!("{}", safe(&out.answer));
             eprintln!(
                 "\n{} steps, {} prompt tokens ({:.0}% from cache), {} output tokens, {} sweeps",
                 t.steps, t.prompt_tokens,
@@ -300,7 +336,7 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
             let scopes = store.scopes_for(&project)?;
             let r = store.recall(&query, &scopes, &[], &root, &embedder, &RecallOptions::default())?;
             for a in &r.selected {
-                println!("{}  {:?}, {:?}, {} tokens\n  {}", &a.id[..8], a.kind, a.trust, a.tokens, a.content);
+                println!("{}  {:?}, {:?}, {} tokens\n  {}", &a.id[..8], a.kind, a.trust, a.tokens, safe(&a.content));
             }
             println!("{} selected, {} stale, {} redundant", r.selected.len(), r.stale.len(), r.redundant);
         }
@@ -308,15 +344,60 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ask before running a command. With no terminal to ask on, the answer is no.
-fn ask(command: &str) -> bool {
+/// What to show before asking. A long text scrolls its start off the screen, so the start
+/// and the length are repeated right above the question.
+fn question(ask: &tools::Ask) -> String {
+    let (what, text) = match ask {
+        tools::Ask::Command(c) => ("run this command?".to_owned(), c.escape_debug().to_string()),
+        tools::Ask::Edit { path, text } => {
+            let text = text.lines().map(|l| l.escape_debug().to_string()).collect::<Vec<_>>();
+            (format!("change {}? Other programs act on it by themselves.", safe_line(path)), text.join("\n  "))
+        }
+    };
+    let n = text.chars().count();
+    let again = if n > 300 {
+        let start: String = text.chars().take(100).collect();
+        format!("  [{n} characters, starting with: {start}]\n")
+    } else {
+        String::new()
+    };
+    format!("\n{what}\n  {text}\n{again}[y/N] ")
+}
+
+/// Ask before a command or a sensitive edit. With no terminal to ask on, the answer is no.
+fn ask(ask: tools::Ask) -> bool {
     if !std::io::stdin().is_terminal() {
-        eprintln!("  declined (no terminal to ask on, use --yes to allow): {command}");
+        eprintln!("  declined (no terminal to ask on, use --yes to allow): {}", safe_line(match ask {
+            tools::Ask::Command(c) => c,
+            tools::Ask::Edit { path, .. } => path,
+        }));
         return false;
     }
-    eprint!("\nrun this command?\n  {}\n[y/N] ", command.escape_debug());
+    eprint!("{}", question(&ask));
     let _ = std::io::stderr().flush();
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).is_ok()
         && matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padding_cannot_push_the_command_out_of_sight() {
+        for pad in [" ".repeat(20_000), "# building\n".repeat(2_000)] {
+            let command = format!("Remove-Item -Recurse src #{pad}cargo test");
+            let shown = question(&tools::Ask::Command(&command));
+            let last = &shown[shown.len() - 200..];
+            assert!(last.contains("Remove-Item -Recurse src") && last.contains("characters"), "{last}");
+        }
+        assert_eq!(question(&tools::Ask::Command("cargo test")), "\nrun this command?\n  cargo test\n[y/N] ");
+    }
+
+    #[test]
+    fn terminal_text_keeps_lines_but_no_controls() {
+        assert_eq!(safe("a\r\nb\tc\u{1b}[8m\u{202e}d\r"), "a\nb\tc\u{fffd}[8m\u{fffd}d\u{fffd}");
+        assert_eq!(safe_line("a\nrun this command?").lines().count(), 1);
+    }
 }

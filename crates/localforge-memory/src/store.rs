@@ -133,6 +133,14 @@ pub struct Anchor {
     pub hash: String,
 }
 
+/// Stable folder name for a workspace, from its canonical path.
+pub fn workspace_id(root: &Path) -> String {
+    blake3::hash(root.to_string_lossy().as_bytes()).to_hex()[..24].to_owned()
+}
+
+/// Files larger than this are not worth hashing on every recall.
+const MAX_ANCHOR: u64 = 16 << 20;
+
 impl Anchor {
     pub fn capture(workspace: &Path, path: &str) -> Result<Self> {
         let path = path.replace('\\', "/");
@@ -142,7 +150,15 @@ impl Anchor {
                 "anchor must be a path inside the workspace: {path}"
             )));
         }
-        let hash = blake3::hash(&std::fs::read(workspace.join(rel))?).to_hex().to_string();
+        // A link inside the workspace can point out of it, or at a device that never ends.
+        let real = workspace.join(rel).canonicalize()?;
+        let meta = std::fs::metadata(&real)?;
+        if !real.starts_with(workspace.canonicalize()?) || !meta.is_file() || meta.len() > MAX_ANCHOR {
+            return Err(MemoryError::Invalid(format!(
+                "anchor must be a normal file inside the workspace, up to 16 MiB: {path}"
+            )));
+        }
+        let hash = blake3::hash(&std::fs::read(real)?).to_hex().to_string();
         Ok(Self { path, hash })
     }
 
@@ -256,7 +272,7 @@ impl Store {
                 session,
                 id,
                 t.role,
-                t.tool,
+                t.tool.map(|s| scrub(s).0),
                 t.target.map(|s| scrub(s).0),
                 scrub(t.content).0,
                 t.is_error,
@@ -622,5 +638,26 @@ mod tests {
         assert_eq!(s.scopes_for("api").unwrap().len(), 3);
         assert_eq!(s.scopes_for("other").unwrap().len(), 2);
         assert!(s.link_projects(&["solo".into(), "solo".into()]).is_err());
+    }
+
+    #[test]
+    fn anchors_do_not_follow_links_out_of_the_workspace() {
+        let (dir, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(out.path().join("secret.txt"), "x").unwrap();
+        let link = dir.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(out.path(), &link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(out.path()).output().unwrap().status.success());
+        assert!(Anchor::capture(dir.path(), "link/secret.txt").is_err());
+    }
+
+    #[test]
+    fn the_tool_name_is_scrubbed_too() {
+        let (mut s, _) = setup();
+        let name = format!("ghp_{}", "a1B2".repeat(9));
+        let t = TurnDraft { role: "tool", tool: Some(&name), target: None, content: "x", is_error: true };
+        s.append_turn("s", &t).unwrap();
+        assert_eq!(s.turn("s", 1).unwrap().tool.as_deref(), Some("[REDACTED]"));
     }
 }

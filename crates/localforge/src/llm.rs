@@ -99,6 +99,32 @@ impl Client {
             .is_ok_and(|r| r.status().is_success())
     }
 
+    /// Check that the server knows our key without giving away which key is right. Another
+    /// program that took the port can answer, but has to guess one request out of 32.
+    pub fn server_knows_key(&self) -> Result<bool> {
+        const DECOYS: u8 = 31;
+        let Some(key) = &self.key else { return Ok(false) };
+        let mut random = [0u8; 1 + DECOYS as usize * 24];
+        getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random source: {e}"))?;
+        let mut keys: Vec<String> = random[1..]
+            .chunks(24)
+            .map(|c| c.iter().map(|b| format!("{b:02x}")).collect())
+            .collect();
+        let at = (random[0] % (DECOYS + 1)) as usize;
+        keys.insert(at, key.clone());
+        for (i, k) in keys.iter().enumerate() {
+            let res = self
+                .http
+                .post(format!("{}/v1/chat/completions", self.base))
+                .header("Authorization", format!("Bearer {k}"))
+                .send_json(json!({}))?;
+            if (res.status() == 401) == (i == at) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub fn chat(&self, model: &str, messages: &[Value], tools: &Value, max_tokens: u32, temperature: f32) -> Result<Reply> {
         let mut body = json!({
             "model": model, "messages": messages, "max_tokens": max_tokens,
