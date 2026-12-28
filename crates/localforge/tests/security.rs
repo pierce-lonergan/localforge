@@ -138,6 +138,27 @@ fn a_listed_note_cannot_look_like_two() {
 }
 
 #[test]
+fn a_stale_note_is_used_again_once_the_user_saves_it() {
+    let (d, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (note, ws) = ("token expiry is compared in UTC", d.path().to_str().unwrap());
+    for f in ["auth.rs", "old.rs"] {
+        std::fs::write(d.path().join(f), "v1").unwrap();
+    }
+    let (url, _) = server(vec![call("memory_save", json!({"kind": "fact", "content": note, "files": ["auth.rs", "old.rs"]})), says("ok")]);
+    assert!(localforge(home.path(), &["run", "x", "--url", &url, "--workspace", ws]).status.success());
+    std::fs::write(d.path().join("auth.rs"), "v2").unwrap();
+    std::fs::remove_file(d.path().join("old.rs")).unwrap();
+    let recall = || text(&localforge(home.path(), &["memory", "--workspace", ws, "recall", "token expiry"]).stdout);
+    assert!(recall().contains("0 selected, 1 stale"), "{}", recall());
+    let o = localforge(home.path(), &["memory", "--workspace", ws, "add", note]);
+    assert!(text(&o.stdout).starts_with("saved"), "{o:?}");
+    assert!(recall().contains("1 selected, 0 stale"), "{}", recall());
+    // It is still tied to the file that is left.
+    std::fs::write(d.path().join("auth.rs"), "v3").unwrap();
+    assert!(recall().contains("0 selected, 1 stale"), "{}", recall());
+}
+
+#[test]
 fn nothing_the_model_sends_reaches_the_terminal_raw() {
     let (d, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let esc = "\u{1b}[8m\u{1b}]52;c;ZXZpbA==\u{7}\rfake";

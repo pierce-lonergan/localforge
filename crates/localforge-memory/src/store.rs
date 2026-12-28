@@ -366,6 +366,15 @@ impl Store {
         raw.ok_or_else(|| MemoryError::NotFound(format!("atom {id}")))?.decode()
     }
 
+    /// Tie a note to its files as they are now, for a user who vouches for it. A file that
+    /// is gone no longer counts.
+    pub fn refresh_anchors(&mut self, id: &str, workspace: &Path) -> Result<()> {
+        let old = self.atom(id)?.anchors;
+        let now: Vec<Anchor> = old.iter().filter_map(|a| Anchor::capture(workspace, &a.path).ok()).collect();
+        self.conn.execute("UPDATE atoms SET anchors = ?2 WHERE id = ?1", params![id, serde_json::to_string(&now)?])?;
+        Ok(())
+    }
+
     /// Declare that these projects share memory.
     pub fn link_projects(&mut self, members: &[String]) -> Result<()> {
         let id = group_id(members);

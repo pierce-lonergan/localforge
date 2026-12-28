@@ -337,7 +337,10 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
                 source_session: None,
                 source_turns: vec![],
             };
-            println!("saved {}", store.record(&draft, &embedder)?);
+            let id = store.record(&draft, &embedder)?;
+            // The agent may have saved the same note, tied to files that changed since.
+            store.refresh_anchors(&id, &root)?;
+            println!("saved {id}");
         }
         MemoryCmd::Recall { query } => {
             let scopes = store.scopes_for(&project)?;
