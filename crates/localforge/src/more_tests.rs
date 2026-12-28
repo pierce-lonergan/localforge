@@ -90,16 +90,18 @@ fn the_key_is_sent_and_redirects_are_not_followed() {
 
 #[test]
 fn saved_notes_are_agent_inferred_and_recall_does_not_repeat_itself() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut s = store();
-    let note = "greeting text says goodbye";
-    let ask = calls("memory_recall", json!({"query": "greeting goodbye"}));
-    run(vec![calls("memory_save", json!({"content": note, "kind": "fact"})), says("ok")], dir.path(), &mut s, 5).0.unwrap();
-    let (_, reqs) = run(vec![ask, says("ok")], dir.path(), &mut s, 5);
-    let m = &reqs[1]["messages"];
-    let first = m[1]["content"].as_str().unwrap();
-    assert!(first.contains(note) && first.contains("AgentInferred"), "{first}");
-    assert_eq!(m[3]["content"], "[nothing new in memory]");
+    // Notes are shown as quoted strings, so the last three do not look like their text.
+    for note in ["greeting text says goodbye", "greeting \"x\" says goodbye", r"greeting in src\bye.txt says goodbye", "greeting\nsays goodbye"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store();
+        let ask = calls("memory_recall", json!({"query": "greeting goodbye"}));
+        run(vec![calls("memory_save", json!({"content": note, "kind": "fact"})), says("ok")], dir.path(), &mut s, 5).0.unwrap();
+        let (_, reqs) = run(vec![ask, says("ok")], dir.path(), &mut s, 5);
+        let m = &reqs[1]["messages"];
+        let first = m[1]["content"].as_str().unwrap();
+        assert!(first.contains("goodbye\"") && first.contains("AgentInferred"), "{first}");
+        assert_eq!(m[3]["content"], "[nothing new in memory]", "{note}");
+    }
 }
 
 #[test]

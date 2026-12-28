@@ -308,7 +308,7 @@ impl Agent<'_> {
             "memory_recall" => {
                 // Notes that were folded away are no longer in front of the model.
                 seen.retain(|n| {
-                    let shown = n.content.replace('\n', "\n  ");
+                    let shown = quoted(&n.content);
                     ctx.messages().any(|m| m.content.contains(&shown))
                 });
                 let recall = self.recall(tools::arg(args, "query")?, seen)?;
