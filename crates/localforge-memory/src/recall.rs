@@ -182,9 +182,11 @@ fn is_covered(atom: &Atom, seen: &[f32], text: &str, threshold: f32) -> bool {
         && words(&atom.content).eq(words(text))
 }
 
+/// Only the end of a word loses punctuation, because `.env` and `!fresh` differ from `env`
+/// and `fresh`.
 fn words(text: &str) -> impl Iterator<Item = String> {
     text.split(|c: char| c.is_whitespace() || "`'\"()[]{},;".contains(c))
-        .map(|t| t.trim_matches(|c: char| ".:!?".contains(c)).to_lowercase())
+        .map(|t| t.trim_end_matches(|c: char| ".:!?".contains(c)).to_lowercase())
         .filter(|t| !t.is_empty() && !matches!(t.as_str(), "a" | "an" | "the"))
 }
 

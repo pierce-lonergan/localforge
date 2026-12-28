@@ -76,6 +76,9 @@ fn a_correction_is_never_redundant() {
         (cache("enabled"), cache("disabled")),
         (cache("not enabled"), cache("enabled")),
         (ports(9090, 8080), ports(8080, 9090)),
+        (cache("set in ./env"), cache("set in /env")),
+        (cache("set in env"), cache("set in .env")),
+        (cache("!fresh"), cache("fresh")),
     ] {
         let mut f = F::new();
         let seen = InContext::from(&f.save(&old, Trust::UserAuthored, vec![]).unwrap());
