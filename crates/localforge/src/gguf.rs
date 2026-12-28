@@ -29,6 +29,8 @@ pub struct Gguf {
     pub other_bytes: u64,
     /// The part of it that `-ngl` moves to the GPU: the output head and its norm.
     pub head_bytes: u64,
+    /// There is no head in the file, so the embeddings are used a second time.
+    pub tied: bool,
 }
 
 impl Gguf {
@@ -214,7 +216,7 @@ fn parse(inner: impl Read + Seek, len: u64) -> Result<Gguf> {
             }
         }
     }
-    Ok(Gguf { arch, meta, block_bytes, other_bytes, head_bytes })
+    Ok(Gguf { arch, meta, block_bytes, other_bytes, head_bytes, tied })
 }
 
 #[cfg(test)]

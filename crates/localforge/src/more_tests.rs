@@ -159,7 +159,7 @@ fn toy(extra: &[(&str, Meta)]) -> Gguf {
     .map(|(k, v)| (format!("toy.{k}"), Meta::Int(v)))
     .into();
     meta.extend(extra.iter().map(|(k, v)| (k.to_string(), v.clone())));
-    Gguf { arch: "toy".into(), meta, block_bytes: vec![1 << 30, 2 << 30, 3 << 30, 4 << 30], head_bytes: 0, other_bytes: 1 << 20 }
+    Gguf { arch: "toy".into(), meta, block_bytes: vec![1 << 30, 2 << 30, 3 << 30, 4 << 30], head_bytes: 0, tied: true, other_bytes: 1 << 20 }
 }
 
 #[test]
@@ -185,6 +185,17 @@ fn plan_leaves_headroom_and_fills_from_the_last_layer() {
     assert_eq!((cpu(fixed + (7 << 30)), cpu(fixed + (7 << 30) - 1)), (3, 6));
     let args = Plan::new(&s, 0, 4096).args().join(" ");
     assert!(["-fit off", "-ctk q8_0", "-ctv q8_0"].iter().all(|f| args.contains(f)), "{args}");
+}
+
+#[test]
+fn an_output_head_on_the_gpu_is_not_counted_on_the_cpu() {
+    let mut g = toy(&[]);
+    // 3 GiB of embeddings. A head of its own adds 2 GiB, or else they are used twice.
+    for (tied, other, head) in [(false, 5, 2), (true, 3, 3)] {
+        (g.tied, g.other_bytes, g.head_bytes) = (tied, other << 30, head << 30);
+        let cpu = |free| Plan::new(&Shape::from_gguf(&g).unwrap(), free, 4096).cpu_weights >> 30;
+        assert_eq!((cpu(64 << 30), cpu(0)), (3, 10 + other), "tied: {tied}");
+    }
 }
 
 #[test]

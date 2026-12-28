@@ -43,6 +43,8 @@ pub struct Shape {
     pub other_bytes: u64,
     /// Output head and its norm, which go to the GPU before any layer.
     pub head_bytes: u64,
+    /// The head is a second copy of the embeddings, not a tensor of its own.
+    pub tied: bool,
     /// KV cache bytes per token for each layer, at q8_0.
     pub kv_per_token: Vec<f64>,
     /// `(window, n)`: every n-th layer sees everything, the others only `window` tokens.
@@ -74,6 +76,7 @@ impl Shape {
             block_bytes: g.block_bytes.clone(),
             other_bytes: g.other_bytes,
             head_bytes: g.head_bytes,
+            tied: g.tied,
             kv_per_token: (0..g.block_bytes.len())
                 .map(|i| kv.get(i).map_or(0.0, |h| (h * (k + v)) as f64 * Q8_BYTES))
                 .collect(),
@@ -93,6 +96,7 @@ impl Shape {
             block_bytes: vec![(file - other) / layers as u64; layers],
             other_bytes: other,
             head_bytes: other,
+            tied: true,
             kv_per_token: vec![2.0 * 256.0 * Q8_BYTES; layers],
             sliding: Some((2048, 4)),
             needs_checkpoints: true,
@@ -113,7 +117,7 @@ impl Shape {
 pub struct Plan {
     pub ctx: u64,
     pub layers: usize,
-    /// Value for `-ngl`. One more than `layers` means the output head is on the GPU too.
+    /// Value for `-ngl`. The output head goes first and counts as one.
     pub gpu_layers: usize,
     pub vram: u64,
     pub cpu_weights: u64,
@@ -139,13 +143,14 @@ impl Plan {
             }
         }
         let blocks_on_cpu: u64 = shape.block_bytes[..layers - on_gpu.saturating_sub(1)].iter().sum();
+        let head_moved = if on_gpu > 0 && !shape.tied { shape.head_bytes } else { 0 };
         Self {
             ctx,
             layers,
             gpu_layers: on_gpu,
             vram: if on_gpu > 0 { used + COMPUTE } else { 0 },
             // The input embeddings stay in RAM whatever `-ngl` says.
-            cpu_weights: blocks_on_cpu + shape.other_bytes,
+            cpu_weights: blocks_on_cpu + shape.other_bytes.saturating_sub(head_moved),
             kv: (0..layers).fold(0, |n, i| shape.kv_bytes(i, ctx).saturating_add(n)),
             needs_checkpoints: shape.needs_checkpoints,
         }
@@ -282,6 +287,7 @@ mod tests {
                 block_bytes: vec![32, 32],
                 other_bytes: 0,
                 head_bytes: 0,
+                tied: true,
             })
         };
         for (heads, key) in [(1 << 40, 1 << 40), (1 << 32, 1 << 31), (8, u64::MAX)] {
