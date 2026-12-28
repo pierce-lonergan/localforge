@@ -45,7 +45,7 @@ Recall works in four steps:
 
 1. Search by keyword (SQLite FTS5) and by vector, and merge the two rankings.
 2. Set aside stale notes.
-3. Skip notes that the context already covers. A note is covered only when a visible note has the same words in the same order and is at least as trusted. Case, punctuation and articles do not count.
+3. Skip notes that the context already covers. A note is covered only when a visible note has the same words in the same order and is at least as trusted. Quotes, commas, a final period, the capital at the start of a sentence, and "a" instead of "the" do not count.
 4. Take the best match, then fill what is left of a small token budget, balancing relevance against variety.
 
 Replaced notes keep an end date and a link to their replacement. Nothing is deleted. So far only the library can replace a note. There is no command or tool for it, so a corrected note is added next to the old one.

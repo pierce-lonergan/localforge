@@ -171,12 +171,20 @@ impl Store {
 /// Two notes are copies when these are equal. Embeddings barely separate "enabled" from
 /// "disabled" or "do" from "do not", so any other word keeps the note.
 ///
-/// Only the end of a word loses punctuation, because `.env` and `!fresh` differ from `env`
-/// and `fresh`.
+/// Copies of a note differ in quotes, commas, the final period, "a" or "the", and the
+/// capital that starts a sentence. Anything else can be the point of a correction: `-d` and
+/// `-D`, `x` and `!x`, `env` and `.env`, "cluster" and "cluster a".
 fn words(text: &str) -> impl Iterator<Item = String> {
-    text.split(|c: char| c.is_whitespace() || "`'\"()[]{},;".contains(c))
-        .map(|t| t.trim_end_matches(|c: char| ".:!?".contains(c)).to_lowercase())
-        .filter(|t| !t.is_empty() && !matches!(t.as_str(), "a" | "an" | "the"))
+    let mut starts = true;
+    text.split(|c: char| c.is_whitespace() || "`'\"()[]{},;".contains(c)).filter(|t| !t.is_empty()).map(move |t| {
+        let first = std::mem::replace(&mut starts, t.ends_with(['.', ':', '!', '?']));
+        let bare = t.trim_end_matches(['.', ':']);
+        let t = if bare.is_empty() { t } else { bare };
+        let mut rest = t.chars();
+        let capital = first && rest.next().is_some_and(char::is_uppercase) && rest.all(char::is_lowercase);
+        let t = if capital { t.to_lowercase() } else { t.to_owned() };
+        if matches!(t.as_str(), "a" | "an") { "the".into() } else { t }
+    })
 }
 
 /// Quote every term so user text can never be read as FTS5 syntax.

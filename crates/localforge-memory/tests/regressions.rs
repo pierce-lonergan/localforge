@@ -79,6 +79,11 @@ fn a_correction_is_never_redundant() {
         (cache("set in ./env"), cache("set in /env")),
         (cache("set in env"), cache("set in .env")),
         (cache("!fresh"), cache("fresh")),
+        ("delete merged branches with git branch -d".into(), "delete merged branches with git branch -D".into()),
+        ("push the image only if dry_run".into(), "push the image only if !dry_run".into()),
+        ("copy env into the image".into(), "copy .env into the image".into()),
+        ("run the script from .".into(), "run the script from ..".into()),
+        ("drain cluster before the upgrade".into(), "drain cluster a before the upgrade".into()),
     ] {
         let mut f = F::new();
         let seen = InContext::from(&f.save(&old, Trust::UserAuthored, vec![]).unwrap());
