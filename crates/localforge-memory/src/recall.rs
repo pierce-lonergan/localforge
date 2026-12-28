@@ -1,12 +1,15 @@
 //! Tier 2 retrieval: staleness check, keyword + vector search, redundancy gate, packing.
 
-use crate::embed::{EmbedKind, Embedder};
+use crate::embed::{EmbedKind, Embedder, is_common};
 use crate::geometry::{PackItem, cone_distance, dot, pack};
-use crate::store::{ATOM_COLUMNS, Atom, RawAtom, Scope, Store};
+use crate::store::{ATOM_COLUMNS, Anchor, Atom, RawAtom, Scope, Store, Trust};
 use crate::Result;
 use rusqlite::params_from_iter;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+/// Tokens of notes per recall. `Store::record` refuses notes that are larger.
+pub const DEFAULT_BUDGET: usize = 400;
 
 #[derive(Debug, Clone)]
 pub struct RecallOptions {
@@ -24,7 +27,7 @@ pub struct RecallOptions {
 impl Default for RecallOptions {
     fn default() -> Self {
         Self {
-            token_budget: 400,
+            token_budget: DEFAULT_BUDGET,
             candidates: 40,
             lambda: 0.7,
             cone_threshold: 0.32,
@@ -38,11 +41,12 @@ impl Default for RecallOptions {
 pub struct InContext {
     pub embedding: Vec<f32>,
     pub content: String,
+    pub trust: Trust,
 }
 
 impl From<&Atom> for InContext {
     fn from(a: &Atom) -> Self {
-        Self { embedding: a.embedding.clone(), content: a.content.clone() }
+        Self { embedding: a.embedding.clone(), content: a.content.clone(), trust: a.trust }
     }
 }
 
@@ -69,7 +73,7 @@ impl Store {
             return Ok(Recall::default());
         }
         let q = embedder.embed(query, EmbedKind::Query)?;
-        let keyword = self.keyword_hits(query, scopes, opts.candidates)?;
+        let keyword = self.keyword_hits(query, scopes)?;
         let atoms = self.active_atoms(scopes)?;
 
         let mut by_vector: Vec<(&str, f32)> = atoms
@@ -78,7 +82,6 @@ impl Store {
             .filter(|(_, c)| *c >= opts.min_cosine)
             .collect();
         by_vector.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
-        by_vector.truncate(opts.candidates);
 
         // Reciprocal rank fusion with the usual constant of 60.
         let mut score: HashMap<&str, f32> = HashMap::new();
@@ -91,11 +94,17 @@ impl Store {
         let mut ranked: Vec<(&Atom, f32)> =
             score.into_iter().filter_map(|(id, s)| Some((atoms.get(id)?, s))).collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
-        ranked.truncate(opts.candidates);
 
-        let (fresh, stale): (Vec<_>, Vec<_>) = ranked
-            .into_iter()
-            .partition(|(a, _)| a.anchors.iter().all(|f| f.is_fresh(workspace)));
+        // Stale notes must not use up candidate places, so check before cutting the list.
+        let mut checked: HashMap<&Anchor, bool> = HashMap::new();
+        let (mut fresh, mut stale) = (Vec::new(), Vec::new());
+        for x in ranked {
+            if fresh.len() == opts.candidates {
+                break;
+            }
+            let ok = x.0.anchors.iter().all(|f| *checked.entry(f).or_insert_with(|| f.is_fresh(workspace)));
+            if ok { fresh.push(x) } else { stale.push(x) }
+        }
         let top = fresh.first().map_or(1.0, |x| x.1);
         let items: Vec<PackItem> = fresh
             .iter()
@@ -106,21 +115,31 @@ impl Store {
             })
             .collect();
         let mut redundant = HashSet::new();
-        let picked =
-            pack(&items, &self.probes.project(&q), opts.token_budget, opts.lambda, |chosen, i| {
-                let seen: Vec<(&[f32], &str)> = active
-                    .iter()
-                    .map(|c| (c.embedding.as_slice(), c.content.as_str()))
-                    .chain(chosen.iter().map(|&j| {
-                        (fresh[j].0.embedding.as_slice(), fresh[j].0.content.as_str())
-                    }))
-                    .collect();
-                let covered = is_covered(fresh[i].0, &seen, opts.cone_threshold);
-                if covered {
-                    redundant.insert(i);
-                }
-                !covered
-            });
+        let mut admit = |chosen: &[usize], i: usize| {
+            let covered = active
+                .iter()
+                .map(|c| (c.embedding.as_slice(), c.content.as_str(), c.trust))
+                .chain(chosen.iter().map(|&j| {
+                    let a = fresh[j].0;
+                    (a.embedding.as_slice(), a.content.as_str(), a.trust)
+                }))
+                .any(|(v, text, trust)| {
+                    trust >= fresh[i].0.trust && is_covered(fresh[i].0, v, text, opts.cone_threshold)
+                });
+            if covered {
+                redundant.insert(i);
+            }
+            !covered
+        };
+        // Rank scores are nearly flat, so short notes would beat the best match on value
+        // per token. Take the best match first and pack the rest into what is left.
+        let first = (0..items.len()).find(|&i| items[i].tokens <= opts.token_budget && admit(&[], i));
+        let left = opts.token_budget - first.map_or(0, |i| items[i].tokens);
+        let mut picked: Vec<usize> = first.into_iter().collect();
+        picked.extend(pack(&items, &self.probes.project(&q), left, opts.lambda, |chosen, i| {
+            let all: Vec<usize> = first.into_iter().chain(chosen.iter().copied()).collect();
+            Some(i) != first && admit(&all, i)
+        }));
         Ok(Recall {
             selected: picked.into_iter().map(|i| fresh[i].0.clone()).collect(),
             stale: stale.into_iter().map(|(a, _)| a.clone()).collect(),
@@ -128,14 +147,14 @@ impl Store {
         })
     }
 
-    fn keyword_hits(&self, query: &str, scopes: &[Scope], limit: usize) -> Result<Vec<String>> {
+    fn keyword_hits(&self, query: &str, scopes: &[Scope]) -> Result<Vec<String>> {
         let Some(expr) = fts_query(query) else { return Ok(vec![]) };
         let (filter, mut args) = scope_filter(scopes, 2);
         args.insert(0, expr);
         let sql = format!(
             "SELECT atoms_fts.atom_id FROM atoms_fts JOIN atoms ON atoms.id = atoms_fts.atom_id \
              WHERE atoms_fts MATCH ?1 AND atoms.status = 'active' AND {filter} \
-             ORDER BY bm25(atoms_fts), atoms.id LIMIT {limit}"
+             ORDER BY bm25(atoms_fts), atoms.id"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(args), |r| r.get(0))?;
@@ -156,30 +175,17 @@ impl Store {
     }
 }
 
-/// Redundant means the meaning is covered and no literal is new. Embeddings barely
-/// separate "port 8080" from "port 9090", so numbers and names are compared as text.
-fn is_covered(atom: &Atom, seen: &[(&[f32], &str)], threshold: f32) -> bool {
-    if seen.is_empty() {
-        return false;
-    }
-    let vectors: Vec<&[f32]> = seen.iter().map(|s| s.0).collect();
-    if cone_distance(&atom.embedding, &vectors).distance >= threshold {
-        return false;
-    }
-    let known: HashSet<&str> = seen.iter().flat_map(|s| literals(s.1)).collect();
-    literals(&atom.content).all(|l| known.contains(l))
+/// Redundant means close in meaning and the same words in the same order. Embeddings barely
+/// separate "enabled" from "disabled" or "do" from "do not", so any other word keeps the note.
+fn is_covered(atom: &Atom, seen: &[f32], text: &str, threshold: f32) -> bool {
+    cone_distance(&atom.embedding, &[seen]).distance < threshold
+        && words(&atom.content).eq(words(text))
 }
 
-/// Tokens that carry exact information: numbers, paths, flags and identifiers.
-fn literals(text: &str) -> impl Iterator<Item = &str> {
+fn words(text: &str) -> impl Iterator<Item = String> {
     text.split(|c: char| c.is_whitespace() || "`'\"()[]{},;".contains(c))
-        .map(|t| t.trim_matches(|c: char| ".:!?".contains(c)))
-        .filter(|t| {
-            t.chars().any(|c| c.is_ascii_digit() || "_/\\=".contains(c))
-                || t.starts_with("--")
-                || t.contains("::")
-                || t.chars().skip(1).any(|c| c.is_uppercase())
-        })
+        .map(|t| t.trim_matches(|c: char| ".:!?".contains(c)).to_lowercase())
+        .filter(|t| !t.is_empty() && !matches!(t.as_str(), "a" | "an" | "the"))
 }
 
 /// Quote every term so user text can never be read as FTS5 syntax.
@@ -187,7 +193,10 @@ fn fts_query(text: &str) -> Option<String> {
     let mut seen = HashSet::new();
     let terms: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.chars().count() > 1 && seen.insert(t.to_lowercase()))
+        .filter(|t| {
+            let t = t.to_lowercase();
+            t.chars().count() > 1 && !is_common(&t) && seen.insert(t)
+        })
         .take(32)
         .map(|t| format!("\"{t}\""))
         .collect();
@@ -212,7 +221,7 @@ fn scope_filter(scopes: &[Scope], first: usize) -> (String, Vec<String>) {
 mod tests {
     use super::*;
     use crate::embed::HashEmbedder;
-    use crate::store::{Anchor, AtomDraft, AtomKind, Trust};
+    use crate::store::{AtomDraft, AtomKind};
 
     struct Fixture {
         store: Store,

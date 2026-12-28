@@ -32,6 +32,8 @@ static KEYED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r#"(?i)(\b[a-z0-9_\-]*(?:api[_-]?key|secret|token|passwd|password)["']?\s*[:=]\s*["'])[^"'\s]{8,}"#,
         // Any value under a name that ends in PASSWORD or SECRET, as in a .env file.
         r#"(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET)=)[^\s\\"'$({<]{6,}"#,
+        // The word has to end a part of the name: API_KEY_PROD, but not KEYBOARD or TOKENIZER.
+        r"(?m)(^\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)S?[0-9]*(?:_[A-Z0-9_]*)?=)[^\s]{6,}",
     ]
     .iter()
     .map(|p| Regex::new(p).expect("static pattern"))
@@ -75,7 +77,8 @@ pub fn scrub(text: &str) -> (String, usize) {
     for re in KEYED.iter() {
         out = re
             .replace_all(&out, |c: &Captures| {
-                if c[0].contains(MASK) {
+                let count = c[1].ends_with("TOKENS=") && c[0][c[1].len()..].bytes().all(|b| b.is_ascii_digit());
+                if count || is_database_key(&c[1]) || c[0].contains(MASK) {
                     return c[0].to_owned();
                 }
                 hits += 1;
@@ -104,6 +107,12 @@ pub fn scrub(text: &str) -> (String, usize) {
         })
         .into_owned();
     (out, hits)
+}
+
+/// A setting that names a column, not a credential.
+fn is_database_key(name: &str) -> bool {
+    let name = name.trim_end_matches('=');
+    ["PRIMARY_KEY", "FOREIGN_KEY", "PARTITION_KEY", "SORT_KEY"].iter().any(|k| name.ends_with(k))
 }
 
 /// Mixed-case strings with digits and high entropy. Hex digests (git SHAs, blake3)

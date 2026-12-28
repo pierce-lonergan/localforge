@@ -126,6 +126,8 @@ impl Agent<'_> {
         let mut was_empty = false;
         while totals.steps < self.options.max_steps {
             totals.steps += 1;
+            let limit = self.options.n_ctx.saturating_sub(self.options.max_output as usize);
+            ctx.set_limit((limit as f64 / scale) as usize);
             if let Some(s) = ctx.maybe_sweep() {
                 totals.sweeps += 1;
                 (self.log)(format!(
@@ -134,7 +136,6 @@ impl Agent<'_> {
                     s.tokens_removed
                 ));
             }
-            let limit = self.options.n_ctx.saturating_sub(self.options.max_output as usize);
             let full = |c: &WorkingContext| (c.tokens() as f64 * scale) as usize > limit;
             while full(&ctx) {
                 if ctx.emergency_sweep().is_none() {
@@ -204,8 +205,13 @@ impl Agent<'_> {
                     if is_error { " (failed)" } else { "" }
                 ));
                 let mut m = Message::new(0, Role::Tool, text);
-                m.tool = Some(call.name.clone());
-                m.target = target;
+                (m.tool, m.target) = (Some(call.name.clone()), target);
+                // Restored text counts as its source, so the restore limit applies to it.
+                if call.name == "restore_turn" && !is_error {
+                    let turn = call.args.as_ref().ok().and_then(|a| a["turn"].as_i64()).unwrap_or(0);
+                    let t = self.store.turn(&self.session, turn)?;
+                    (m.tool, m.target) = (t.tool, t.target);
+                }
                 m.is_error = is_error;
                 m.tool_call_id = Some(call.id.clone());
                 self.add(&mut ctx, m)?;
@@ -283,6 +289,11 @@ impl Agent<'_> {
         }
         match call.name.as_str() {
             "memory_recall" => {
+                // Notes that were folded away are no longer in front of the model.
+                seen.retain(|n| {
+                    let shown = n.content.replace('\n', "\n  ");
+                    ctx.messages().any(|m| m.content.contains(&shown))
+                });
                 let recall = self.recall(tools::arg(args, "query")?, seen)?;
                 let text = self.note_recall(&recall, seen);
                 Ok(if text.is_empty() { "[nothing new in memory]".into() } else { text })
@@ -295,7 +306,11 @@ impl Agent<'_> {
                 if ctx.note_restore(turn) {
                     (self.log)(format!("output of turn {turn} is needed often, keeping it from now on"));
                 }
-                Ok(t.content)
+                Ok(if t.content.contains("[REDACTED]") {
+                    format!("{}\n[parts that looked like secrets were removed, so read the file again before editing it]", t.content)
+                } else {
+                    t.content
+                })
             }
             other => bail!("there is no tool called '{other}'"),
         }
@@ -324,7 +339,14 @@ impl Agent<'_> {
             source_session: Some(self.session.clone()),
             source_turns: vec![],
         };
-        Ok(format!("saved note {}", self.store.record(&draft, self.embedder)?))
+        let id = self.store.record(&draft, self.embedder)?;
+        let atom = self.store.atom(&id)?;
+        if atom.anchors.iter().all(|a| a.is_fresh(self.tools.root())) {
+            return Ok(format!("saved note {id}"));
+        }
+        // The same note was saved before and its files have changed since.
+        let paths: Vec<_> = atom.anchors.iter().map(|a| a.path.as_str()).collect();
+        bail!("note {id} already exists but is out of date, because these files changed: {}. Check them, then save it again with all of them in 'files'", paths.join(", "))
     }
 
     fn recall(&self, query: &str, seen: &[InContext]) -> Result<Recall> {
@@ -586,5 +608,168 @@ mod tests {
         std::fs::write(dir.path().join("AGENTS.md"), "use tabs").unwrap();
         #[cfg(windows)]
         assert!(build_prefix(dir.path()).system.contains("use tabs"));
+    }
+}
+
+#[cfg(test)]
+mod long_session_tests {
+    use super::*;
+    use localforge_memory::{embed::HashEmbedder, estimate_tokens};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::mpsc;
+
+    type Call = Option<(&'static str, Value)>;
+
+    /// Runs the agent against a server that answers request `n` with `script(n, messages)`
+    /// and reports `ratio` real tokens per estimated token. Returns the outcome and every
+    /// message list that was sent.
+    fn scripted(dir: &Path, store: &mut Store, n_ctx: usize, ratio: f64, mut script: impl FnMut(usize, &[Value]) -> Call + Send + 'static) -> (Result<Outcome>, Vec<Vec<Value>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (n, s) in listener.incoming().enumerate() {
+                let mut s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let (mut len, mut line) = (0usize, String::new());
+                while r.read_line(&mut line).unwrap() > 2 {
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let msgs = req["messages"].as_array().unwrap().clone();
+                let msg = match script(n, &msgs) {
+                    Some((name, args)) => json!({"content": "", "tool_calls": [{"id": format!("c{n}"), "function": {"name": name, "arguments": args.to_string()}}]}),
+                    None => json!({"content": "done"}),
+                };
+                let tokens = (estimate_tokens(&(req["tools"].to_string() + &req["messages"].to_string())) as f64 * ratio) as u64;
+                let text = json!({"choices": [{"message": msg}], "usage": {"prompt_tokens": tokens}}).to_string();
+                tx.send(msgs).ok();
+                write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}", text.len()).unwrap();
+            }
+        });
+        let client = Client::new(&url, None, false).unwrap();
+        let out = Agent {
+            client: &client,
+            store,
+            embedder: &HashEmbedder::new(256),
+            tools: &mut Tools::new(dir, Box::new(|_| true)).unwrap(),
+            project: "p".into(),
+            session: "s".into(),
+            options: Options { model: "m".into(), n_ctx, max_steps: 60, max_output: 4096, temperature: 0.0 },
+            log: Box::new(|_| {}),
+        }
+        .run("qqq");
+        (out, rx.try_iter().collect())
+    }
+
+    fn text(m: &Value) -> &str {
+        m["content"].as_str().unwrap()
+    }
+
+    fn setup(files: usize, bytes: usize) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..files {
+            std::fs::write(dir.path().join(format!("m{i}.rs")), format!("let v{i} = {i};\n").repeat(bytes / 14)).unwrap();
+        }
+        (dir, Store::in_memory(&HashEmbedder::new(256)).unwrap())
+    }
+
+    fn read(i: usize) -> Call {
+        Some(("read_file", json!({"path": format!("m{i}.rs")})))
+    }
+
+    #[test]
+    fn a_long_run_of_failing_commands_does_not_end_the_session() {
+        let (dir, mut store) = setup(0, 0);
+        let (out, _) = scripted(dir.path(), &mut store, 32_768, 1.0, |n, _| {
+            let print = if cfg!(windows) { format!("'run {n} failed; ' * 900") } else { format!("yes 'run {n} failed;' | head -900") };
+            (n < 14).then(|| ("run_command", json!({"command": format!("{print}; exit 101")})))
+        });
+        assert_eq!(out.unwrap().answer, "done");
+    }
+
+    #[test]
+    fn notes_that_were_folded_can_be_recalled_again() {
+        let (dir, mut store) = setup(24, 4000);
+        let note = AtomDraft {
+            scope: Scope::Project("p".into()), kind: AtomKind::Process, trust: Trust::UserAuthored,
+            content: format!("zebra deploys: {}", "tag first, then promote both regions. ".repeat(18)),
+            anchors: vec![], source_session: None, source_turns: vec![],
+        };
+        store.record(&note, &HashEmbedder::new(256)).unwrap();
+        let ask = || Some(("memory_recall", json!({"query": "zebra deploys"})));
+        let (_, sent) = scripted(dir.path(), &mut store, 32_768, 1.0, move |n, _| match n {
+            0 | 24 => ask(),
+            1..=23 => read(n),
+            _ => None,
+        });
+        let last = sent.last().unwrap();
+        assert!(text(&last[3]).starts_with("[FOLDED"), "the test needs the first recall to be folded");
+        assert!(text(last.last().unwrap()).contains("zebra deploys: tag first"), "{}", text(last.last().unwrap()));
+    }
+
+    #[test]
+    fn output_restored_twice_is_really_kept() {
+        let (dir, mut store) = setup(56, 4200);
+        let mut next = 0;
+        let (_, sent) = scripted(dir.path(), &mut store, 32_768, 1.0, move |n, m| {
+            if n == 55 {
+                return None;
+            }
+            if n > 0 && !m.iter().any(|x| text(x).contains("let v0 = 0;")) {
+                return Some(("restore_turn", json!({"turn": 3})));
+            }
+            next += 1;
+            read(next - 1)
+        });
+        let restores = sent.last().unwrap().iter().filter(|m| m["tool_calls"].to_string().contains("restore_turn")).count();
+        assert!(restores == 2, "{restores} restores");
+    }
+
+    #[test]
+    fn saving_a_stale_note_again_does_not_claim_success() {
+        let (dir, mut store) = setup(1, 100);
+        let mut save = |args: Value| {
+            let (_, sent) = scripted(dir.path(), &mut store, 32_768, 1.0, move |n, _| (n == 0).then(|| ("memory_save", args.clone())));
+            text(sent.last().unwrap().last().unwrap()).to_owned()
+        };
+        let bare = json!({"content": "token expiry is checked in m0.rs", "kind": "fact"});
+        let mut full = bare.clone();
+        full["files"] = json!(["m0.rs"]);
+        assert!(save(full.clone()).starts_with("saved"));
+        std::fs::write(dir.path().join("m0.rs"), "changed").unwrap();
+        let reply = save(bare);
+        assert!(reply.contains("out of date") && reply.contains("m0.rs"), "{reply}");
+        assert!(save(full).starts_with("saved"));
+    }
+
+    #[test]
+    fn restored_text_says_when_something_was_removed() {
+        let (dir, mut store) = setup(0, 0);
+        std::fs::write(dir.path().join("env.sh"), "DB_PASSWORD=hunter2hunter2\n").unwrap();
+        let (_, sent) = scripted(dir.path(), &mut store, 32_768, 1.0, |n, _| match n {
+            0 => Some(("read_file", json!({"path": "env.sh"}))),
+            1 => Some(("restore_turn", json!({"turn": 3}))),
+            _ => None,
+        });
+        assert!(text(&sent[2][5]).contains("were removed"), "{}", text(&sent[2][5]));
+    }
+
+    #[test]
+    fn planned_sweeps_come_before_emergency_sweeps() {
+        for (n_ctx, ratio, bytes) in [(16_384, 1.15, 2500), (32_768, 1.3, 4500)] {
+            let (dir, mut store) = setup(36, bytes);
+            let (out, sent) = scripted(dir.path(), &mut store, n_ctx, ratio, |n, _| if n < 36 { read(n) } else { None });
+            assert!(out.unwrap().totals.sweeps > 0);
+            // An emergency sweep leaves one full output. A planned one leaves the last six.
+            let full = |m: &Vec<Value>| m.iter().filter(|x| x["role"] == "tool" && !text(x).starts_with("[FOLDED")).count();
+            let least = sent[6..].iter().map(full).min().unwrap();
+            assert!(least >= 6, "{n_ctx}: only {least} full outputs left");
+        }
     }
 }

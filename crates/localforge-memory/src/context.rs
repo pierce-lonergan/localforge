@@ -128,6 +128,8 @@ pub struct WorkingContext {
     step: usize,
     rent: f64,
     restores: HashMap<(String, String), u32>,
+    limit: usize,
+    force: bool,
 }
 
 /// After this many restores of one tool and target, it is never folded again.
@@ -146,6 +148,8 @@ impl WorkingContext {
             step: 0,
             rent: 0.0,
             restores: HashMap::new(),
+            limit: usize::MAX,
+            force: false,
         }
     }
 
@@ -158,13 +162,15 @@ impl WorkingContext {
         let hash = blake3::hash(msg.content.as_bytes());
         let mut folded = false;
         if msg.role == Role::Tool && estimate_tokens(&msg.content) >= self.policy.min_fold_tokens {
-            let twin = self.entries.iter().find(|e| {
+            let twin = self.entries.iter().position(|e| {
                 !e.folded && e.msg.role == Role::Tool && e.hash == hash && !self.is_dead(e)
             });
-            if let Some(twin) = twin {
+            if let Some(i) = twin {
+                // The text was just asked for again, so it is as recent as this step.
+                self.entries[i].step = self.step;
+                let turn = self.entries[i].msg.turn;
                 msg.content = format!(
-                    "[SAME AS turn={} -> output is identical and still visible above]",
-                    twin.msg.turn
+                    "[SAME AS turn={turn} -> identical output is above. If it has been folded since, call restore_turn({turn})]"
                 );
                 folded = true;
             }
@@ -198,8 +204,9 @@ impl WorkingContext {
             Strategy::LazySweep => {
                 self.rent += self.policy.rho * dead as f64;
                 let price = self.live_tail();
-                if self.tokens() >= self.policy.watermark
-                    && dead >= self.policy.min_dead_for_pressure
+                let watermark = self.policy.watermark.min(self.limit / 10 * 9);
+                if self.tokens() >= watermark
+                    && dead >= self.policy.min_dead_for_pressure.min(self.limit / 8)
                 {
                     self.sweep(SweepReason::Pressure, self.policy.recent_steps)
                 } else if self.rent >= price as f64 && dead >= self.policy.min_dead_for_rent {
@@ -212,17 +219,23 @@ impl WorkingContext {
     }
 
     /// Last resort before the window overflows: fold all but the latest step. Call again if
-    /// it still does not fit. Short errors go second, and `None` means nothing is left.
+    /// it still does not fit.
+    ///
+    /// If that frees nothing, short errors and output exempted by `RESTORE_LIMIT` go as
+    /// well. `None` means nothing is left to fold.
     pub fn emergency_sweep(&mut self) -> Option<SweepReport> {
         self.sweep(SweepReason::Emergency, 1).or_else(|| {
-            let short_errors: Vec<usize> = (0..self.entries.len())
-                .filter(|&i| {
-                    let e = &self.entries[i];
-                    e.msg.is_error && !e.folded && e.tokens >= self.policy.min_fold_tokens && e.step < self.step
-                })
-                .collect();
-            self.fold(SweepReason::Emergency, short_errors)
+            self.force = true;
+            let report = self.sweep(SweepReason::Emergency, 1);
+            self.force = false;
+            report
         })
+    }
+
+    /// Tell the context how many estimated tokens really fit, so that a planned sweep
+    /// comes before an emergency one.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
     }
 
     /// Record that the model asked for folded text back. Returns true once the source has
@@ -244,10 +257,10 @@ impl WorkingContext {
     fn foldable(&self, e: &Entry, recent: usize) -> bool {
         e.msg.role == Role::Tool
             && !e.folded
-            && (!e.msg.is_error || e.tokens > LONG_ERROR)
+            && (self.force || !e.msg.is_error || e.tokens > LONG_ERROR)
             && e.tokens >= self.policy.min_fold_tokens
             && e.step + recent <= self.step
-            && self.restores.get(&key(&e.msg)).is_none_or(|&n| n < RESTORE_LIMIT)
+            && (self.force || self.restores.get(&key(&e.msg)).is_none_or(|&n| n < RESTORE_LIMIT))
     }
 
     /// Live tokens after the first foldable entry: the text a sweep forces to be re-read.
@@ -399,8 +412,9 @@ mod tests {
         step(&mut ctx, 0, "a", &body(0, 900));
         step(&mut ctx, 1, "a", &body(0, 900));
         assert!(ctx.messages().last().unwrap().content.starts_with("[SAME AS turn=1"));
+        step(&mut ctx, 2, "b", &body(1, 900));
         ctx.emergency_sweep().unwrap();
-        step(&mut ctx, 2, "a", &body(0, 900));
+        step(&mut ctx, 3, "a", &body(0, 900));
         assert!(ctx.messages().last().unwrap().content.starts_with("000000"));
     }
 

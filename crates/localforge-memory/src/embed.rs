@@ -49,10 +49,14 @@ impl Embedder for HashEmbedder {
         self.dims
     }
 
-    fn embed(&self, text: &str, _kind: EmbedKind) -> Result<Vec<f32>> {
+    fn embed(&self, text: &str, kind: EmbedKind) -> Result<Vec<f32>> {
         let mut v = vec![0f32; self.dims];
         let lower = text.to_lowercase();
         for word in lower.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1) {
+            // Only the query side, so stored vectors stay valid and the id does not change.
+            if kind == EmbedKind::Query && is_common(word) {
+                continue;
+            }
             self.add(&mut v, word, 1.0);
             let chars: Vec<char> = word.chars().collect();
             for tri in chars.windows(3) {
@@ -62,6 +66,15 @@ impl Embedder for HashEmbedder {
         normalize(&mut v);
         Ok(v)
     }
+}
+
+/// Words that say nothing about the topic. "not", "no" and "never" are left out on purpose.
+pub(crate) fn is_common(word: &str) -> bool {
+    const WORDS: &str = " a about after all also an and any are as at be because been before but by can \
+        could did do does for from had has have how i if in into is it its just like me my now of on or our \
+        out please should so some than that the their them then there these they this to us was we were what \
+        when where which while who why will with would you your ";
+    WORDS.contains(&format!(" {word} "))
 }
 
 /// Scale to unit length. A zero vector becomes the first basis vector so that every

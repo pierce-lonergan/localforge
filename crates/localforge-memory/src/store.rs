@@ -126,7 +126,7 @@ fn group_id(members: &[String]) -> String {
     serde_json::to_string(&m).expect("strings serialize")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Anchor {
     /// Path relative to the workspace, with forward slashes.
     pub path: String,
@@ -239,7 +239,15 @@ impl Store {
 
     fn init(conn: Connection, embedder: &dyn Embedder) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // SQLite does not wait for the busy timeout when it switches a file to WAL.
+        let start = std::time::Instant::now();
+        while let Err(e) = conn.pragma_update(None, "journal_mode", "WAL") {
+            let busy = e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
+            if !busy || start.elapsed().as_secs() >= 5 {
+                return Err(e.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.execute_batch(SCHEMA)?;
         conn.execute(
@@ -387,6 +395,12 @@ impl Store {
         if content.is_empty() {
             return Err(MemoryError::Invalid("empty memory".into()));
         }
+        let (tokens, max) = (estimate_tokens(&content), crate::recall::DEFAULT_BUDGET);
+        if tokens > max {
+            return Err(MemoryError::Invalid(format!(
+                "the note has about {tokens} tokens and can never be recalled above {max}; split it"
+            )));
+        }
         let (scope_type, scope_id) = draft.scope.key();
         let kind = name(&draft.kind)?;
         let mut h = blake3::Hasher::new();
@@ -429,7 +443,12 @@ fn insert(tx: &Transaction, d: &AtomDraft, p: &Prepared) -> Result<String> {
         .optional()?;
     let anchors = serde_json::to_string(&d.anchors)?;
     if let Some((id, trust)) = existing {
-        if d.trust >= parse::<Trust>(trust)? {
+        let old = parse::<Trust>(trust)?;
+        if d.trust < old && d.trust >= Trust::AgentInferred && !d.anchors.is_empty() {
+            // The text is the same and was checked against these files, so keep it usable.
+            tx.execute("UPDATE atoms SET anchors = ?2 WHERE id = ?1", params![id, anchors])?;
+        }
+        if d.trust >= old {
             // Fresh evidence also refreshes which file versions the atom was checked against.
             tx.execute(
                 "UPDATE atoms SET proof_count = proof_count + 1, trust = ?2, \
