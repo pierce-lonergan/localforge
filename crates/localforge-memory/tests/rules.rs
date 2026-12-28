@@ -223,11 +223,11 @@ fn the_gate_drops_copies_and_keeps_new_facts() {
     n.add("Deploy the staging cluster, with `make release`, after tagging a commit.");
     let r = n.recall("deploy release tagging", &[], &opts);
     assert_eq!((r.selected.len(), r.redundant), (1, 1));
-    // Articles alone do not make a new note, even where leaving them out moves the vector.
+    // A missing article can change the meaning, as in "drain cluster a", so both notes stay.
     n.add("The database enforces the last point as well as the code");
     n.add("database enforces last point as well as code");
     let r = n.recall("database enforces point", &[], &opts);
-    assert_eq!((r.selected.len(), r.redundant), (1, 1));
+    assert_eq!((r.selected.len(), r.redundant), (2, 0));
     // One more word can change the meaning, so that note stays.
     n.add("deploy the staging cluster with make release after tagging the release commit");
     let r = n.recall("deploy release tagging", &[], &opts);
@@ -241,7 +241,7 @@ fn the_gate_drops_copies_and_keeps_new_facts() {
         let mut n = Notes::new();
         let a = n.add(&format!("always use {x} {tail}"));
         let b = n.add(&format!("always use {y} {tail}"));
-        assert!(cone_distance(&b.embedding, &[&a.embedding]).distance < 0.32, "vectors alone cannot tell them apart");
+        assert!(dot(&b.embedding, &a.embedding) > 0.94, "vectors alone cannot tell them apart");
         let r = n.recall("always use staging cluster", &[InContext::from(&a)], &opts);
         assert_eq!(r.selected.iter().map(|s| &s.id).collect::<Vec<_>>(), [&b.id], "{y}");
     }

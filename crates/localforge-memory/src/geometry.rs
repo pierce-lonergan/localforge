@@ -1,71 +1,11 @@
-//! Convex-geometry helpers for deciding which memories are worth their tokens.
+//! Helpers for deciding which memories are worth their tokens.
 //!
-//! * [`cone_distance`]: how far a vector is from the cone spanned by vectors already in
-//!   context. Near zero means the new note is a blend of notes the model can already see.
-//!   Recall compares words instead, because such a blend can still say something new.
 //! * [`Probes`] and [`WidthState`]: a Monte Carlo estimate of the mean width of a set,
 //!   used as a diversity score with diminishing returns.
 //! * [`pack`]: budgeted selection that mixes relevance with that diversity score.
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-/// Result of projecting a vector onto a cone.
-#[derive(Debug, Clone)]
-pub struct ConeFit {
-    pub distance: f32,
-    /// Non-negative weight per active vector.
-    pub weights: Vec<f32>,
-}
-
-/// `min ||v - sum(a_i * s_i)||` over `a_i >= 0`, by coordinate descent on the Gram matrix.
-///
-/// Every iterate is feasible, so stopping early can only over-estimate the distance.
-/// Solver error therefore keeps a memory; it never drops one.
-pub fn cone_distance(v: &[f32], active: &[&[f32]]) -> ConeFit {
-    let k = active.len();
-    let vv = dot(v, v) as f64;
-    let mut a = vec![0f64; k];
-    if k == 0 {
-        return ConeFit { distance: vv.sqrt() as f32, weights: vec![] };
-    }
-    let b: Vec<f64> = active.iter().map(|s| dot(s, v) as f64).collect();
-    let mut gram = vec![0f64; k * k];
-    for i in 0..k {
-        for j in i..k {
-            let g = dot(active[i], active[j]) as f64;
-            gram[i * k + j] = g;
-            gram[j * k + i] = g;
-        }
-    }
-    for _ in 0..500 {
-        let mut change = 0f64;
-        for i in 0..k {
-            let gii = gram[i * k + i];
-            if gii <= 1e-12 {
-                continue;
-            }
-            let others: f64 = (0..k).filter(|&j| j != i).map(|j| gram[i * k + j] * a[j]).sum();
-            let next = ((b[i] - others) / gii).max(0.0);
-            change = change.max((next - a[i]).abs());
-            a[i] = next;
-        }
-        if change < 1e-7 {
-            break;
-        }
-    }
-    let mut r2 = vv;
-    for i in 0..k {
-        r2 -= 2.0 * a[i] * b[i];
-        for j in 0..k {
-            r2 += a[i] * a[j] * gram[i * k + j];
-        }
-    }
-    ConeFit {
-        distance: r2.max(0.0).sqrt() as f32,
-        weights: a.into_iter().map(|x| x as f32).collect(),
-    }
 }
 
 /// Fixed Gaussian directions, reproducible from a seed.
@@ -214,15 +154,6 @@ mod tests {
         v
     }
 
-    fn blend(parts: &[&[f32]]) -> Vec<f32> {
-        let mut v = vec![0f32; parts[0].len()];
-        for p in parts {
-            v.iter_mut().zip(*p).for_each(|(a, b)| *a += b);
-        }
-        normalize(&mut v);
-        v
-    }
-
     #[test]
     fn width_of_a_segment_is_its_length_and_triangle_is_half_perimeter() {
         let probes = Probes::new(200_000, 2, 7);
@@ -248,34 +179,6 @@ mod tests {
             pts[2..5].iter().for_each(|p| big.add(p));
             assert!(small.gain(&pts[5]) + 1e-6 >= big.gain(&pts[5]));
         }
-    }
-
-    /// Checks the design doc's claim on its own kind of synthetic data. It says nothing
-    /// about real embeddings, where 0.32 still has to be calibrated.
-    #[test]
-    fn cone_gate_catches_blends_that_pairwise_cosine_misses() {
-        let mut rng = SplitMix(3);
-        let (mut pairwise_caught, mut novel_dropped) = (0, 0);
-        for _ in 0..200 {
-            let set: Vec<Vec<f32>> = (0..12).map(|_| unit(&mut rng, 24)).collect();
-            let refs: Vec<&[f32]> = set.iter().map(Vec::as_slice).collect();
-            for v in [blend(&refs[..2]), blend(&refs[..3])] {
-                assert!(cone_distance(&v, &refs).distance < 0.05);
-                pairwise_caught += refs.iter().any(|s| dot(s, &v) > 0.85) as usize;
-            }
-            novel_dropped += (cone_distance(&unit(&mut rng, 24), &refs).distance < 0.32) as usize;
-        }
-        assert!(pairwise_caught < 40, "pairwise caught {pairwise_caught} of 400");
-        assert_eq!(novel_dropped, 0);
-    }
-
-    #[test]
-    fn cone_handles_empty_duplicate_and_opposite_vectors() {
-        let e = [1.0f32, 0.0];
-        assert!((cone_distance(&e, &[]).distance - 1.0).abs() < 1e-6);
-        assert!(cone_distance(&e, &[&e, &e, &e]).distance < 1e-3);
-        // Weights must stay non-negative, so the opposite direction cannot explain v.
-        assert!((cone_distance(&e, &[&[-1.0, 0.0]]).distance - 1.0).abs() < 1e-6);
     }
 
     #[test]

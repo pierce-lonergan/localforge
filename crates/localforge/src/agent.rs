@@ -921,6 +921,7 @@ mod long_session_tests {
         }
     }
 
+    #[test]
     fn a_note_with_a_deleted_file_says_what_to_do() {
         let (dir, mut store) = setup(2, 100);
         let mut save = |content: &str, files: Value| {

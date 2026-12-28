@@ -527,10 +527,15 @@ fn left_out(line: &str) -> Option<usize> {
     line.strip_prefix("[... ")?.strip_suffix(" left out ...]")?.split(' ').next()?.parse().ok()
 }
 
-/// The same with a limit in estimated tokens.
+/// The same with a limit in estimated tokens. They follow from the bytes, so text with many
+/// long characters at its ends can take more than one try.
 fn clip_tokens(s: &str, max: usize) -> String {
-    let tokens = estimate_tokens(s);
-    if tokens <= max { s.to_owned() } else { clip(s, s.chars().count() * max / tokens) }
+    let (mut out, mut keep) = (s.to_owned(), s.chars().count());
+    while keep > 0 && estimate_tokens(&out) > max {
+        keep = keep * max / estimate_tokens(&out);
+        out = clip(s, keep);
+    }
+    out
 }
 
 /// Whether `part` starts at more than one place in `text`, counting places that overlap.
@@ -759,6 +764,11 @@ mod tests {
         let s = format!("START{}END", "x".repeat(50_000));
         let c = clip(&s, MAX_OUTPUT);
         assert!(c.starts_with("START") && c.ends_with("END") && c.len() < 13_000);
+        for s in [s, "\u{8aac}".repeat(4000) + &"x".repeat(4000)] {
+            let n = estimate_tokens(&clip_tokens(&s, 2048));
+            assert!((1900..=2048).contains(&n), "{n}");
+        }
+        assert!(clip_tokens(&"x".repeat(500), 1).len() < 60);
     }
 
     #[test]
