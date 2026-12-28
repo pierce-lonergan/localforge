@@ -245,10 +245,17 @@ impl Store {
         Ok(())
     }
 
+    /// Run several queries on one state of the index, since another process may be updating it.
+    fn reading<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.code_tables()?;
+        let _tx = self.conn.unchecked_transaction()?;
+        read()
+    }
+
     /// Definitions called `name`. It can include scopes, modules or folders, as in
     /// `Store::open`, `store.Store.open` or `open`.
     pub fn code_symbols(&self, project: &str, name: &str) -> Result<Vec<CodeSymbol>> {
-        Ok(self.find(project, name)?.into_iter().map(|(_, s)| s).collect())
+        self.reading(|| Ok(self.find(project, name)?.into_iter().map(|(_, s)| s).collect()))
     }
 
     /// Names that contain `part`, for when a lookup finds nothing.
@@ -266,6 +273,10 @@ impl Store {
 
     /// Calls that lead, or may lead, to a definition called `name`. Best matches first.
     pub fn code_callers(&self, project: &str, name: &str) -> Result<Vec<CodeCall>> {
+        self.reading(|| self.callers(project, name))
+    }
+
+    fn callers(&self, project: &str, name: &str) -> Result<Vec<CodeCall>> {
         let mut ids = HashSet::new();
         for (id, _) in self.find(project, name)? {
             let mut stmt = self.conn.prepare_cached("SELECT call FROM code_edges WHERE callee = ?1")?;
@@ -293,6 +304,10 @@ impl Store {
 
     /// Calls made inside definitions called `name`, in source order.
     pub fn code_callees(&self, project: &str, name: &str) -> Result<Vec<CodeCall>> {
+        self.reading(|| self.callees(project, name))
+    }
+
+    fn callees(&self, project: &str, name: &str) -> Result<Vec<CodeCall>> {
         let mut calls = Vec::new();
         for (id, _) in self.find(project, name)? {
             let mut stmt = self.conn.prepare_cached("SELECT id FROM code_calls WHERE caller = ?1 ORDER BY line, id")?;
@@ -305,7 +320,10 @@ impl Store {
 
     /// Everything defined in a file. The end of the path is enough if only one file has it.
     pub fn code_outline(&self, project: &str, path: &str) -> Result<Outline> {
-        self.code_tables()?;
+        self.reading(|| self.outline(project, path))
+    }
+
+    fn outline(&self, project: &str, path: &str) -> Result<Outline> {
         let wanted = path.trim().replace('\\', "/");
         let wanted = wanted.trim_start_matches("./");
         let mut stmt = self.conn.prepare("SELECT id, path, partial FROM code_files WHERE project = ?1 ORDER BY path")?;
@@ -353,7 +371,6 @@ impl Store {
     }
 
     fn find(&self, project: &str, name: &str) -> Result<Vec<(i64, CodeSymbol)>> {
-        self.code_tables()?;
         let path = query_path(name);
         let Some(last) = path.last() else { return Ok(vec![]) };
         let path: Vec<String> = path.iter().map(|p| resolve::same_dash(p)).collect();
@@ -1329,6 +1346,37 @@ mod tests {
         set(&p, 50);
         assert_eq!(p.index().updated, 1);
         assert_eq!(p.store.code_symbols("p", "six").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn queries_work_while_another_process_updates_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::open(&dir.path().join("m.db"), &HashEmbedder::new(64)).unwrap();
+        let root = dir.path().join("src");
+        std::fs::create_dir(&root).unwrap();
+        let write = |i: usize| {
+            let calls = (0..1500).map(|n| format!("def f{n}_{i}():\n    go()\n")).collect::<String>();
+            std::fs::write(root.join("a.py"), format!("def go():\n    pass\n{calls}")).unwrap();
+            // Without a second file that changes, the new calls would get the ids of the old ones.
+            std::fs::write(root.join("b.py"), format!("def f{i}():\n    x()\n")).unwrap();
+        };
+        write(0);
+        let (mut one, two) = (open(), open());
+        one.index_workspace("p", &root).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 1..15 {
+                    write(i);
+                    one.index_workspace("p", &root).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let calls = two.code_callers("p", "go").unwrap();
+                assert!(calls.is_empty() || calls.len() == 1500, "{}", calls.len());
+            }
+        });
     }
 
     #[test]
