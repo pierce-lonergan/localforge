@@ -28,7 +28,9 @@ const MAX_FILE: u64 = 1 << 20;
 /// The parser stops the whole program when it gets no memory. For TypeScript that cannot be
 /// parsed it uses about 1400 bytes per byte of source, for other languages far less.
 const MAX_TYPESCRIPT: u64 = 256 << 10;
-const SKIP_DIRS: &[&str] = &[".git", ".localforge", "target", "node_modules", "dist", ".venv"];
+const SKIP_DIRS: &[&str] = &[".git", ".localforge", "node_modules", ".venv"];
+/// Folders of build output, and the file next to them that shows that they are.
+const BUILD_DIRS: &[(&str, &str)] = &[("target", "Cargo.toml"), ("dist", "package.json")];
 /// Calls linked per transaction, so other users of the database get a turn.
 const LINK_BATCH: usize = 5_000;
 /// Definitions kept in memory from one batch to the next, at about 2 KB each.
@@ -96,14 +98,14 @@ CREATE INDEX code_edges_callee ON code_edges(callee);
 
 const PROJECT_FILES: &str = "(SELECT id FROM code_files WHERE project = ?1)";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexReport {
     pub files: usize,
     /// New or changed files read in this run.
     pub updated: usize,
     pub removed: usize,
     /// Source files that are too large, not UTF-8 or not readable.
-    pub skipped: usize,
+    pub skipped: Vec<String>,
     /// Files with syntax errors. What could be read from them is included.
     pub partial: usize,
     pub symbols: usize,
@@ -183,7 +185,7 @@ impl Store {
         for (path, full) in found.files {
             let limit = |l: Lang| if matches!(l, Lang::TypeScript | Lang::Tsx) { MAX_TYPESCRIPT } else { MAX_FILE };
             let Some((lang, text)) = Lang::of(&path).and_then(|l| Some((l, read_source(&full, limit(l))?))) else {
-                report.skipped += 1;
+                report.skipped.push(path);
                 continue;
             };
             let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
@@ -667,6 +669,10 @@ fn source_files(root: &Path) -> Result<Found> {
             Err(e) if base.is_empty() => return Err(e.into()),
             entries => entries.into_iter().flatten(),
         };
+        // `target` can also be a normal folder of source code.
+        let is_build = |name: &str| {
+            BUILD_DIRS.iter().any(|(dir, sign)| *dir == name && (base.is_empty() || folder.join(sign).is_file()))
+        };
         for e in entries.flatten() {
             let (Ok(kind), Ok(name)) = (e.file_type(), e.file_name().into_string()) else { continue };
             let path = format!("{base}{name}");
@@ -674,7 +680,7 @@ fn source_files(root: &Path) -> Result<Found> {
                 found.files.push((path, e.path()));
             } else if kind.is_file() && name == "Cargo.toml" {
                 found.crates.extend(read_source(&e.path(), MAX_FILE).and_then(|t| read_crate(&base, &t)));
-            } else if kind.is_dir() && !SKIP_DIRS.contains(&name.as_str()) {
+            } else if kind.is_dir() && !SKIP_DIRS.contains(&name.as_str()) && !is_build(&name) {
                 folders.push((format!("{path}/"), e.path()));
             }
         }
@@ -1155,6 +1161,9 @@ mod tests {
             ("bad.rs", "fn before() {}\nfn broken( {{{ let = ;\nstruct Late;\n"),
             ("node_modules/x.js", "function hidden() {}"),
             ("sub/target/y.rs", "fn hidden() {}"),
+            ("sub/Cargo.toml", "[workspace]\n"),
+            ("dist/z.js", "function hidden() {}"),
+            ("src/target/spec.rs", "fn spec() {}"),
             ("notes.txt", "fn hidden() {}"),
         ]);
         p.write("latin.py", b"def caf\xe9(): pass");
@@ -1165,15 +1174,17 @@ mod tests {
         p.write("deep.rs", "mod a { fn f() { f(|| ".repeat(5_000));
         p.write("empty.ts", "");
         let r = p.index();
-        assert_eq!((r.files, r.skipped, r.partial), (6, 3, 3));
+        assert_eq!((r.files, r.partial), (7, 3));
+        assert_eq!(r.skipped, ["big.js", "big.ts", "latin.py"]);
         assert!(p.store.code_symbols("p", "hidden").unwrap().is_empty());
+        assert_eq!(p.store.code_symbols("p", "spec").unwrap().len(), 1);
         assert_eq!(p.store.code_symbols("p", "good").unwrap().len(), 1);
         let bad = p.store.code_outline("p", "bad.rs").unwrap();
         assert!(bad.partial && bad.symbols[0].name == "before", "{bad:?}");
         p.write("good.rs", b"\xff\xfe");
-        assert!(p.index().files == 5 && p.store.code_symbols("p", "good").unwrap().is_empty());
+        assert!(p.index().files == 6 && p.store.code_symbols("p", "good").unwrap().is_empty());
         assert!(p.store.index_workspace("p", &p.dir.path().join("missing")).is_err());
-        assert_eq!(p.index().files, 5, "a missing folder must not empty the index");
+        assert_eq!(p.index().files, 6, "a missing folder must not empty the index");
     }
 
     #[test]

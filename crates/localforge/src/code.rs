@@ -22,23 +22,23 @@ pub fn query(store: &mut Store, project: &str, root: &Path, args: &Value) -> Res
         "outline" => outline,
         other => bail!("kind must be symbol, callers, callees or outline, not '{other}'"),
     };
-    store.index_workspace(project, root)?;
-    answer(store, project, name)
+    let skipped = store.index_workspace(project, root)?.skipped;
+    answer(store, project, name, &skipped)
 }
 
-fn symbols(store: &Store, project: &str, name: &str) -> Result<String> {
+fn symbols(store: &Store, project: &str, name: &str, skipped: &[String]) -> Result<String> {
     let found = store.code_symbols(project, name)?;
     if found.is_empty() {
-        return missing(store, project, name);
+        return missing(store, project, name, skipped);
     }
     let line = |s: &CodeSymbol| format!("{} {} {} | {}", place(s), s.kind, s.name, s.signature);
     Ok(cap(found.iter().map(line).collect()))
 }
 
-fn callers(store: &Store, project: &str, name: &str) -> Result<String> {
+fn callers(store: &Store, project: &str, name: &str, skipped: &[String]) -> Result<String> {
     let found = store.code_symbols(project, name)?;
     if found.is_empty() {
-        return missing(store, project, name);
+        return missing(store, project, name, skipped);
     }
     let calls = store.code_callers(project, name)?;
     let mut lines = vec![format!("[{} call(s) to {}]", calls.len(), list(&found, 3))];
@@ -58,10 +58,10 @@ fn callers(store: &Store, project: &str, name: &str) -> Result<String> {
     Ok(text)
 }
 
-fn callees(store: &Store, project: &str, name: &str) -> Result<String> {
+fn callees(store: &Store, project: &str, name: &str, skipped: &[String]) -> Result<String> {
     let found = store.code_symbols(project, name)?;
     if found.is_empty() {
-        return missing(store, project, name);
+        return missing(store, project, name, skipped);
     }
     let calls = store.code_callees(project, name)?;
     let mut lines = Vec::new();
@@ -97,8 +97,12 @@ fn callees(store: &Store, project: &str, name: &str) -> Result<String> {
     Ok(cap(lines))
 }
 
-fn outline(store: &Store, project: &str, path: &str) -> Result<String> {
-    let o = store.code_outline(project, path)?;
+fn outline(store: &Store, project: &str, path: &str, skipped: &[String]) -> Result<String> {
+    let end = format!("/{}", path.replace('\\', "/").trim_start_matches("./"));
+    let o = store.code_outline(project, path).or_else(|e| match skipped.iter().find(|p| format!("/{p}").ends_with(&end)) {
+        Some(p) => bail!("{p} is not in the index because it is too large, not UTF-8 or not readable"),
+        None => Err(e.into()),
+    })?;
     let mut lines = vec![format!("[{}]", o.path)];
     if o.partial {
         lines.push("[this file has syntax errors, so some symbols may be missing]".into());
@@ -110,9 +114,14 @@ fn outline(store: &Store, project: &str, path: &str) -> Result<String> {
     Ok(cap(lines))
 }
 
-fn missing(store: &Store, project: &str, name: &str) -> Result<String> {
+fn missing(store: &Store, project: &str, name: &str, skipped: &[String]) -> Result<String> {
     let similar = store.code_similar(project, name, 8)?;
-    let hint = if similar.is_empty() { String::new() } else { format!(" Similar names: {}", similar.join(", ")) };
+    let mut hint = if similar.is_empty() { String::new() } else { format!(" Similar names: {}", similar.join(", ")) };
+    if !skipped.is_empty() {
+        let end = if skipped.len() > 5 { ", ..." } else { "" };
+        let some = skipped[..skipped.len().min(5)].join(", ");
+        hint += &format!(" Not read because they are too large, not UTF-8 or not readable: {} file(s), {some}{end}", skipped.len());
+    }
     Ok(format!("[no definition of {name} in the Rust, Python, JavaScript or TypeScript files.{hint}]"))
 }
 
@@ -160,7 +169,10 @@ pub fn index(workspace: &Path) -> Result<()> {
     let start = Instant::now();
     let r = store.index_workspace(&crate::project_name(&root), &root)?;
     let ms = start.elapsed().as_secs_f64() * 1000.0;
-    println!("files:    {} ({} updated, {} removed, {} skipped, {} with syntax errors)", r.files, r.updated, r.removed, r.skipped, r.partial);
+    println!("files:    {} ({} updated, {} removed, {} skipped, {} with syntax errors)", r.files, r.updated, r.removed, r.skipped.len(), r.partial);
+    for path in &r.skipped {
+        println!("skipped:  {path}");
+    }
     println!("symbols:  {}", r.symbols);
     println!("calls:    {} ({} linked to a definition, {} of those ambiguous)", r.calls, r.linked, r.ambiguous);
     println!("time:     {ms:.0} ms");
@@ -222,6 +234,18 @@ mod tests {
         assert!(ask(FILES, "outline", "none.rs").is_err());
         assert!(ask(FILES, "who", "x").unwrap_err().to_string().contains("callers"));
         assert!(ask(FILES, "symbol", " ").is_err());
+    }
+
+    #[test]
+    fn files_that_were_not_read_are_named() {
+        let big = format!("fn late() {{}}\n//{}", "x".repeat(1 << 20));
+        let files = [("a.rs", "fn early() {}\n"), ("big.rs", &big)];
+        for kind in ["symbol", "callers", "callees"] {
+            let text = ask(&files, kind, "late").unwrap();
+            assert!(text.contains("Not read") && text.contains("1 file(s), big.rs]"), "{text}");
+        }
+        assert!(ask(&files, "outline", "./big.rs").unwrap_err().to_string().contains("too large"));
+        assert!(!ask(FILES, "symbol", "late").unwrap().contains("Not read"));
     }
 
     #[test]
