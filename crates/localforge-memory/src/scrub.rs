@@ -32,10 +32,12 @@ static KEYED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // There can be a type before the value, as in `KEY: &str = "..."`. It has no digits, so
         // that it cannot be the value.
         r#"(?i)(\b[a-z0-9_\-]*(?:api[_-]?key|secret|token|passwd|password)["']?\??\s*(?:[:=]|:[^=,;(){}!"\n0-9]{1,60}=)\s*["'])[^"'\s]{8,}"#,
-        // Any value under a name that ends in PASSWORD or SECRET, as in a .env file.
-        r#"(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET)=)[^\s\\"'$({<]{6,}"#,
+        // A whole line of a .env file, also with the `file:line:` of a search in front.
         // The word has to end a part of the name: API_KEY_PROD, but not KEYBOARD or TOKENIZER.
-        r"(?m)(^\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)S?[0-9]*(?:_[A-Z0-9_]*)?=)[^\s]{6,}",
+        r"(?m)(^(?:[^:\n]+:[0-9]+:)?\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)S?[0-9]*(?:_[A-Z0-9_]*)?=)[^\s]{6,}",
+        // Any value under a name that ends in PASSWORD or SECRET elsewhere in a line. It may
+        // not start like code, and a quote or a backslash can end the text around it.
+        r#"(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET)=)[^\s\\"'$({<]{6}[^\s\\"']*"#,
     ]
     .iter()
     .map(|p| Regex::new(p).expect("static pattern"))
@@ -170,6 +172,15 @@ mod tests {
         assert_eq!(out, "DB_PASSWORD=[REDACTED]\napi_key = \"[REDACTED]\"");
         let (out, _) = scrub("postgres://admin:s3cr3tpw@db.local/x");
         assert_eq!(out, "postgres://admin:[REDACTED]@db.local/x");
+    }
+
+    #[test]
+    fn a_password_with_symbols_leaves_nothing_behind() {
+        for name in ["DB_PASSWORD=", "export CLIENT_SECRET=", "app.env:3: DB_PASSWORD=", "app.env:4: STRIPE_KEY=", "docker run -e DB_PASSWORD="] {
+            for value in ["hunter22$ecretTail99", "abcdef(ghijkl99", "abcdef<ghijkl99", "correcthorsebattery"] {
+                assert_eq!(scrub(&format!("{name}{value}\nA=1")).0, format!("{name}[REDACTED]\nA=1"));
+            }
+        }
     }
 
     #[test]
