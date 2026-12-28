@@ -239,7 +239,9 @@ impl Agent<'_> {
                     Ok(t) => (t, false),
                     Err(e) => (format!("ERROR: {e:#}"), true),
                 };
-                let text = tools::clip_tokens(&text, room.max(LEAST_ROOM));
+                // Redact the ledger's copy before the cut. Half a secret no longer looks like one.
+                let clean = tools::shorten(&localforge_memory::scrub::scrub(&text).0, room.max(LEAST_ROOM));
+                let text = tools::shorten(&text, room.max(LEAST_ROOM));
                 let target = call.args.as_ref().ok().and_then(|a| tools::target(&call.name, a));
                 (self.log)(format!(
                     "{} {}{}",
@@ -259,7 +261,7 @@ impl Agent<'_> {
                 m.tool_call_id = Some(call.id.clone());
                 // A repeat of visible output becomes a short pointer, so count what was added.
                 let before = ctx.tokens();
-                self.add(&mut ctx, m)?;
+                self.add_as(&mut ctx, m, Some(&clean))?;
                 room = room.saturating_sub(ctx.tokens() - before);
             }
         }
@@ -293,7 +295,12 @@ impl Agent<'_> {
     }
 
     /// Write a message to the ledger first, then show it to the model.
-    fn add(&mut self, ctx: &mut WorkingContext, mut m: Message) -> Result<()> {
+    fn add(&mut self, ctx: &mut WorkingContext, m: Message) -> Result<()> {
+        self.add_as(ctx, m, None)
+    }
+
+    /// The same, with other text for the ledger.
+    fn add_as(&mut self, ctx: &mut WorkingContext, mut m: Message, ledger: Option<&str>) -> Result<()> {
         let full = match &m.tool_calls {
             Some(c) => format!("{}\n{}", m.content, redacted(c.clone())),
             None => m.content.clone(),
@@ -304,7 +311,7 @@ impl Agent<'_> {
                 role: m.role.as_str(),
                 tool: m.tool.as_deref(),
                 target: m.target.as_deref(),
-                content: &full,
+                content: ledger.unwrap_or(&full),
                 is_error: m.is_error,
             },
         )?;
@@ -791,6 +798,32 @@ mod long_session_tests {
         let last = sent.last().unwrap();
         assert!(text(&last[3]).starts_with("[FOLDED"), "the test needs the first recall to be folded");
         assert!(text(last.last().unwrap()).contains("zebra deploys: tag first"), "{}", text(last.last().unwrap()));
+    }
+
+    #[test]
+    fn a_secret_cut_by_an_output_limit_is_not_stored_in_part() {
+        let (dir, mut store) = setup(0, 0);
+        let token = format!("ghp_{}", "nQ7v".repeat(9));
+        std::fs::write(dir.path().join("min.js"), format!("needle{}\"{token}\";{}", "a;".repeat(90), "b;".repeat(90))).unwrap();
+        let key = "aB3/dE6+gH9/jK2x".repeat(4) + "\n";
+        let pem = format!("-----BEGIN {0} KEY-----\n{1}-----END {0} KEY-----\n", "PRIVATE", key.repeat(50));
+        // Its first line falls into the part that is left out, and its last lines do not.
+        std::fs::write(dir.path().join("a.txt"), format!("{}{pem}{}", "text\n".repeat(1400), "text\n".repeat(800))).unwrap();
+        let shell = if cfg!(windows) { "Get-Content a.txt; exit 3" } else { "cat a.txt; exit 3" };
+        let (_, sent) = scripted(dir.path(), &mut store, 65_536, 1.0, move |n, _| match n {
+            0 => Some(("search", json!({"text": "needle"}))),
+            1 => Some(("run_command", json!({"command": shell}))),
+            2 => Some(("restore_turn", json!({"turn": 5}))),
+            _ => None,
+        });
+        let hits = store.turn("s", 3).unwrap().content;
+        assert!(hits.contains("needle") && !hits.contains("ghp_"), "{hits}");
+        let seen = text(&sent[2][5]);
+        assert!(seen.contains("left out") && seen.contains("aB3/dE6"), "the test needs a key that is cut");
+        assert!(seen.starts_with("ERROR: [exit 3]") && seen.len() < 13_000);
+        assert!(text(&sent[3][7]).starts_with("[SAME AS turn=5"), "restored text must be exact");
+        let row = store.turn("s", 5).unwrap().content;
+        assert!(row.contains("left out") && !row.contains("aB3/dE6"), "{row}");
     }
 
     #[test]

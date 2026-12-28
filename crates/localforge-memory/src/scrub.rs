@@ -65,6 +65,11 @@ fn is_secret_value(v: &str) -> bool {
         && !path
 }
 
+/// The inside of a key file, for a text that starts after the BEGIN line.
+static KEY_LINES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[A-Za-z0-9+/]{64}(?:\r?\n[A-Za-z0-9+/]{64})+(?:\r?\n[A-Za-z0-9+/]+={0,2})?").expect("static pattern")
+});
+
 static CANDIDATE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b[A-Za-z0-9+_\-]{32,}={0,2}").expect("static pattern"));
 
@@ -80,6 +85,16 @@ pub fn scrub(text: &str) -> (String, usize) {
             })
             .into_owned();
     }
+    out = KEY_LINES
+        .replace_all(&out, |c: &Captures| {
+            // A list of hex digests has the same line length, but one case.
+            if !c[0].bytes().any(|b| b.is_ascii_uppercase()) || !c[0].bytes().any(|b| b.is_ascii_lowercase()) {
+                return c[0].to_owned();
+            }
+            hits += 1;
+            MASK.to_owned()
+        })
+        .into_owned();
     for re in KEYED.iter() {
         out = re
             .replace_all(&out, |c: &Captures| {
@@ -214,6 +229,17 @@ mod tests {
     fn unterminated_private_key_is_removed_to_the_end() {
         let text = format!("x\n-----BEGIN {} KEY-----\nMIIabc\nmore", "PRIVATE");
         assert_eq!(scrub(&text).0, "x\n[REDACTED]");
+    }
+
+    #[test]
+    fn a_private_key_without_its_first_line_is_removed() {
+        let line = "aB3/dE6+gH9/jK2x".repeat(4);
+        for end in ["\n", "\r\n"] {
+            let text = format!("[id.pem lines 2-9 of 9]{end}{line}{end}{line}{end}{line}{end}aB3/dE6=={end}-----END");
+            assert_eq!(scrub(&text).0, format!("[id.pem lines 2-9 of 9]{end}[REDACTED]{end}-----END"));
+        }
+        let digests = format!("{}\n", blake3::hash(b"x").to_hex()).repeat(3);
+        assert_eq!(scrub(&digests).0, digests);
     }
 
     #[test]

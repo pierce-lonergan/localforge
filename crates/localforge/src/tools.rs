@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use localforge_memory::estimate_tokens;
 use localforge_memory::prefix::ToolSpec;
+use localforge_memory::scrub::scrub;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::Read;
@@ -114,7 +115,7 @@ pub fn target(tool: &str, args: &Value) -> Option<String> {
         _ => "path",
     };
     // Scrub first: a secret cut in half no longer looks like one.
-    let s = localforge_memory::scrub::scrub(args[key].as_str()?).0;
+    let s = scrub(args[key].as_str()?).0;
     let n = s.chars().count();
     Some(if n <= 120 { s } else { format!("{}... [{n} characters]", s.chars().take(120).collect::<String>()) })
 }
@@ -203,7 +204,7 @@ impl Tools {
         let last = args["end"].as_u64().map_or(usize::MAX, |e| e as usize);
         let end = last.clamp(start, lines.len()).min(start + MAX_LINES - 1);
         let shown = lines[start - 1..end].join("\n");
-        Ok(clip(&format!("[{path} lines {start}-{end} of {}]\n{shown}", lines.len()), MAX_OUTPUT))
+        Ok(format!("[{path} lines {start}-{end} of {}]\n{shown}", lines.len()))
     }
 
     fn list_files(&self, args: &Value) -> Result<String> {
@@ -229,7 +230,11 @@ impl Tools {
             if let Ok(text) = read_text(path) {
                 for (i, line) in text.lines().enumerate() {
                     if line.to_lowercase().contains(&needle) {
-                        let line: String = line.trim().chars().take(200).collect();
+                        let mut line = line.trim().to_owned();
+                        if line.chars().count() > 200 {
+                            // Scrub first, as in `target`. No secret is much longer than this.
+                            line = scrub(&line.chars().take(4_000).collect::<String>()).0.chars().take(200).collect();
+                        }
                         hits.push(format!("{rel}:{}: {line}", i + 1));
                         if hits.len() > MAX_HITS {
                             return false;
@@ -307,7 +312,7 @@ impl Tools {
         let shown = changed_lines(&old, &new);
         self.allow_edit(path, &full, &shown)?;
         std::fs::write(&full, if crlf { new.replace('\n', "\r\n") } else { new })?;
-        Ok(clip(&format!("edited {path}. Check that this part now reads as intended:\n{shown}"), MAX_OUTPUT))
+        Ok(format!("edited {path}. Check that this part now reads as intended:\n{shown}"))
     }
 
     fn run_command(&mut self, args: &Value) -> Result<String> {
@@ -352,7 +357,7 @@ impl Tools {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let text = clip([out.text(), err.text()].join("\n").trim(), MAX_OUTPUT);
+        let text = [out.text(), err.text()].join("\n").trim().to_owned();
         match status {
             Some(s) if s.success() => Ok(format!("[exit 0]\n{text}")),
             Some(s) => bail!("[exit {}]\n{text}", s.code().unwrap_or(-1)),
@@ -468,9 +473,15 @@ fn read_text(path: &Path) -> Result<String> {
         .context("not a UTF-8 text file")
 }
 
-/// Keep the start and the end, which is where errors and summaries usually are.
-pub fn clip(s: &str, max: usize) -> String {
-    let (n, half) = (s.chars().count(), max / 2);
+/// Cut a tool's output to the usual limit, and to `tokens` if that is less.
+pub fn shorten(s: &str, tokens: usize) -> String {
+    clip_tokens(&clip(s, MAX_OUTPUT), tokens)
+}
+
+/// Keep the start and the end, which is where errors and summaries usually are. The result is
+/// not longer than `max`, so restored text is not cut a second time.
+fn clip(s: &str, max: usize) -> String {
+    let (n, half) = (s.chars().count(), max.saturating_sub(60) / 2);
     if n <= max {
         return s.to_owned();
     }
@@ -480,7 +491,7 @@ pub fn clip(s: &str, max: usize) -> String {
 }
 
 /// The same with a limit in estimated tokens.
-pub fn clip_tokens(s: &str, max: usize) -> String {
+fn clip_tokens(s: &str, max: usize) -> String {
     let tokens = estimate_tokens(s);
     if tokens <= max { s.to_owned() } else { clip(s, s.chars().count() * max / tokens) }
 }
@@ -830,7 +841,7 @@ mod tests {
             peak.fetch_max(memory(), std::sync::atomic::Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(5));
         });
-        assert!(call(&mut t, "run_command", json!({"command": command})).unwrap().len() < 13_000);
+        assert!(call(&mut t, "run_command", json!({"command": command})).unwrap().len() < 2 * KEEP + 100);
         let grown = done.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(before);
         assert!(grown < 128 << 20, "grew by {} MiB", grown >> 20);
     }
