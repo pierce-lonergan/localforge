@@ -8,6 +8,7 @@ use localforge_memory::embed::Embedder;
 use localforge_memory::estimate_tokens;
 use localforge_memory::prefix::{self, Prefix, PrefixInput, SharedCore};
 use localforge_memory::recall::{InContext, Recall, RecallOptions};
+use localforge_memory::scrub::scrub;
 use localforge_memory::store::{Anchor, AtomDraft, AtomKind, Scope, Store, Trust, TurnDraft};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -92,6 +93,29 @@ fn quoted(text: &str) -> String {
         s = s.replace(c, "\\n");
     }
     s
+}
+
+/// Tool calls for the ledger. Arguments are JSON text, where a line break is written `\n` and
+/// hides the start of a secret after it, so each string in them is redacted by itself.
+fn redacted(mut calls: Value) -> Value {
+    fn strings(v: &mut Value) {
+        match v {
+            Value::String(s) => *s = scrub(s).0,
+            Value::Array(a) => a.iter_mut().for_each(strings),
+            Value::Object(o) => o.values_mut().for_each(strings),
+            _ => {}
+        }
+    }
+    for args in calls.as_array_mut().into_iter().flatten().filter_map(|c| c.pointer_mut("/function/arguments")) {
+        let parsed = args.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+        if let Some(mut v) = parsed {
+            strings(&mut v);
+            *args = json!(v.to_string());
+        } else {
+            strings(args);
+        }
+    }
+    calls
 }
 
 /// Messages in the shape the chat endpoint expects.
@@ -271,7 +295,7 @@ impl Agent<'_> {
     /// Write a message to the ledger first, then show it to the model.
     fn add(&mut self, ctx: &mut WorkingContext, mut m: Message) -> Result<()> {
         let full = match &m.tool_calls {
-            Some(c) => format!("{}\n{c}", m.content),
+            Some(c) => format!("{}\n{}", m.content, redacted(c.clone())),
             None => m.content.clone(),
         };
         m.turn = self.store.append_turn(
@@ -814,6 +838,28 @@ mod long_session_tests {
         });
         assert!(text(&sent[2][5]).contains("hunter2hunter2"), "{}", text(&sent[2][5]));
         assert!(store.turn("s", 3).unwrap().content.ends_with("DB_PASSWORD=[REDACTED]"));
+    }
+
+    #[test]
+    fn secrets_in_a_tool_call_are_redacted_like_in_a_file() {
+        let (dir, mut store) = setup(0, 0);
+        let aws = format!("AKIA{}", "A1B2".repeat(4));
+        let files = [
+            (".env", "A=1\nDB_PASSWORD=correcthorsebattery\nSTRIPE_KEY=rk9live8abcdef12\n".to_owned()),
+            ("config.json", "{\n  \"password\": \"correcthorsebattery\"\n}\n".to_owned()),
+            ("keys.txt", format!("one:\n{aws}\n")),
+        ];
+        let (_, sent) = scripted(dir.path(), &mut store, 32_768, 1.0, move |n, _| {
+            files.get(n).map(|(path, text)| ("edit_file", json!({"path": path, "search": "", "replace": text})))
+        });
+        for (turn, path) in [(2, ".env"), (4, "config.json"), (6, "keys.txt")] {
+            let row = store.turn("s", turn).unwrap().content;
+            assert!(row.contains(path) && row.contains("[REDACTED]"), "{row}");
+            assert!(!["correcthorse", "rk9live", &aws].iter().any(|s| row.contains(s)), "{row}");
+        }
+        // The model still sees its own calls as it wrote them.
+        let calls = json!(sent.last().unwrap()).to_string();
+        assert!(calls.contains("correcthorse") && calls.contains(&aws) && !calls.contains("[REDACTED]"));
     }
 
     #[test]
