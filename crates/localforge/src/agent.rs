@@ -104,6 +104,7 @@ impl Agent<'_> {
         // Real tokens per estimated token, learned from the server's counts.
         let mut scale = 1.0f64;
         let mut last_calls = (String::new(), 0usize);
+        let mut cut_off = 0;
         while totals.steps < self.options.max_steps {
             totals.steps += 1;
             if let Some(s) = ctx.maybe_sweep() {
@@ -137,7 +138,15 @@ impl Agent<'_> {
 
             if reply.calls.is_empty() {
                 if reply.truncated {
-                    bail!("the reply was cut off at {} tokens", self.options.max_output);
+                    // Reasoning models can spend the whole limit thinking.
+                    cut_off += 1;
+                    if cut_off > 2 {
+                        bail!("three replies were cut off at {} tokens; try a higher --max-output", self.options.max_output);
+                    }
+                    (self.log)("the reply was cut off, asking for a shorter one".into());
+                    let nudge = "Your last reply was cut off by the length limit. Think briefly, then call one tool or give your final answer.";
+                    self.add(&mut ctx, Message::new(0, Role::User, nudge))?;
+                    continue;
                 }
                 return Ok(Outcome { answer: reply.content, totals });
             }
@@ -379,6 +388,20 @@ mod tests {
         let m = &reqs[0]["messages"];
         assert!(m[1]["content"].as_str().unwrap().contains("the greeting lives in g.txt"));
         assert!(!m[0]["content"].as_str().unwrap().contains("g.txt"));
+    }
+
+    #[test]
+    fn a_cut_off_reply_is_retried_a_limited_number_of_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::in_memory(&HashEmbedder::new(256)).unwrap();
+        let mut cut = says("thinking about");
+        cut["choices"][0]["finish_reason"] = json!("length");
+        let (out, reqs) = run(vec![cut.clone(), says("done")], dir.path(), &mut store, 10);
+        assert_eq!(out.unwrap().answer, "done");
+        assert!(reqs[1]["messages"][3]["content"].as_str().unwrap().contains("cut off"));
+        let (out, reqs) = run(vec![cut.clone(), cut.clone(), cut], dir.path(), &mut store, 10);
+        assert!(out.is_err_and(|e| e.to_string().contains("--max-output")));
+        assert_eq!(reqs.len(), 3);
     }
 
     #[test]
