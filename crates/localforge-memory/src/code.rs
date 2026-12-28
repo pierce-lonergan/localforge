@@ -660,8 +660,13 @@ struct Found {
 /// Walk the project. Links are not followed.
 fn source_files(root: &Path) -> Result<Found> {
     let mut found = Found::default();
-    let mut folders = vec![(String::new(), std::fs::read_dir(root)?)];
-    while let Some((base, entries)) = folders.pop() {
+    let mut folders = vec![(String::new(), root.to_path_buf())];
+    while let Some((base, folder)) = folders.pop() {
+        // Open it only now, or a project with many folders holds a handle for each of them.
+        let entries = match std::fs::read_dir(&folder) {
+            Err(e) if base.is_empty() => return Err(e.into()),
+            entries => entries.into_iter().flatten(),
+        };
         for e in entries.flatten() {
             let (Ok(kind), Ok(name)) = (e.file_type(), e.file_name().into_string()) else { continue };
             let path = format!("{base}{name}");
@@ -670,9 +675,7 @@ fn source_files(root: &Path) -> Result<Found> {
             } else if kind.is_file() && name == "Cargo.toml" {
                 found.crates.extend(read_source(&e.path(), MAX_FILE).and_then(|t| read_crate(&base, &t)));
             } else if kind.is_dir() && !SKIP_DIRS.contains(&name.as_str()) {
-                if let Ok(entries) = std::fs::read_dir(e.path()) {
-                    folders.push((format!("{path}/"), entries));
-                }
+                folders.push((format!("{path}/"), e.path()));
             }
         }
     }
