@@ -60,12 +60,12 @@ pub(super) struct Site {
 }
 
 /// Files that stand for their folder, so their name is not part of a path in code.
-fn is_index(file: &str) -> bool {
+pub(super) fn is_index(file: &str) -> bool {
     matches!(file, "main" | "lib" | "mod" | "index" | "__init__")
 }
 
 /// Folders and file name without its extension.
-fn file_parts(path: &str) -> Vec<String> {
+pub(super) fn file_parts(path: &str) -> Vec<String> {
     let stem = path.rsplit_once('.').map_or(path, |(s, _)| s);
     let stem = stem.strip_suffix(".d").unwrap_or(stem);
     stem.split('/').map(same_dash).collect()
@@ -89,7 +89,8 @@ pub(super) fn names(path: &[String], target: &[String]) -> bool {
         Some((first, rest)) if first.is_empty() => (true, rest),
         _ => (false, path),
     };
-    if path.is_empty() || path.last() != target.last() || pinned && path.first() != target.first() {
+    let starts = |t: &[String]| path.first() == t.first() || is_index(&t[0]) && path.first() == t.get(1);
+    if path.is_empty() || path.last() != target.last() || pinned && !starts(target) {
         return false;
     }
     let mut rest = target.iter();
@@ -107,6 +108,14 @@ pub(super) fn resolve(site: &Site, named: &[Target]) -> (Vec<i64>, f64) {
         let all: Vec<&Target> = known().filter(reachable).filter(fits).collect();
         // With `store::open`, a function in that file comes before `Store::open` in it.
         let direct: Vec<&Target> = all.iter().filter(|t| t.is_direct(&site.path)).copied().collect();
+        if site.path[0].is_empty() {
+            // The path names a module, so the caller's own file is no better than another,
+            // and in Rust a method needs its type in the path.
+            let whole = |t: &&Target| site.lang != Lang::Rust || !matches!(t.kind.as_str(), "method" | "associated fn");
+            let fit: Vec<&Target> = if direct.is_empty() { all.into_iter().filter(whole).collect() } else { direct };
+            let here = fit.iter().all(|t| t.file == site.file);
+            return link(fit, if here { SAME_FILE } else { UNIQUE });
+        }
         nearest(site, if direct.is_empty() { all } else { direct })
     };
     match site.form {

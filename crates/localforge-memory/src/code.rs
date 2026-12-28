@@ -801,6 +801,30 @@ mod tests {
     }
 
     #[test]
+    fn crate_and_super_do_not_mean_the_file_of_the_call() {
+        let mut p = Project::new(&[
+            ("src/main.rs", "mod net;\npub fn log(s: &str) {}\npub fn scrub(s: &str) {}\n"),
+            (
+                "src/net.rs",
+                "use crate::scrub;\nfn log(s: &str) { crate::log(s) }\npub fn send() { super::log(\"x\"); self::log(\"x\"); }\n\
+                 struct Db;\nimpl Db { fn scrub(&self) { scrub(\"x\") } }\n\
+                 mod tests {\n    use super::send;\n    fn t() { send(); super::log(\"x\"); crate::net::log(\"x\"); }\n}\n",
+            ),
+            ("tests/it.rs", "fn setup() {}\nfn one() { crate::setup(); }\n"),
+            ("tests/other.rs", "fn setup() {}\n"),
+            ("lib.rs", "pub fn top() { crate::low(); }\npub fn low() {}\n"),
+        ]);
+        p.index();
+        let (main, net) = ("0.8 src/main.rs:log", "0.9 src/net.rs:log");
+        assert_eq!(p.callers("main.rs/log"), [format!("src/net.rs:2 log {main}"), format!("src/net.rs:3 send {main}")]);
+        assert_eq!(p.callers("net.rs/log"), [format!("src/net.rs:3 send {net}"), format!("src/net.rs:8 tests::t {net}"), format!("src/net.rs:8 tests::t {net}")]);
+        assert_eq!(p.callers("scrub"), ["src/net.rs:5 Db::scrub 0.8 src/main.rs:scrub"]);
+        assert_eq!(p.callers("send"), ["src/net.rs:8 tests::t 0.9 src/net.rs:send"]);
+        assert_eq!(p.callers("setup"), ["tests/it.rs:2 one 0.9 tests/it.rs:setup"]);
+        assert_eq!(p.callers("low"), ["lib.rs:1 top 0.9 lib.rs:low"]);
+    }
+
+    #[test]
     fn updates_follow_content_and_relink_unchanged_callers() {
         let mut p = Project::new(&[
             ("a.py", "from b import go\n\ndef main():\n    go()\n"),

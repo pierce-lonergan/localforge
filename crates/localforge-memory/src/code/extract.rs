@@ -1,5 +1,6 @@
 //! Pull definitions and calls out of one source file.
 
+use super::resolve::{file_parts, is_index};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
@@ -85,7 +86,7 @@ pub(super) struct Call {
     /// Id of the symbol that contains the call, if any.
     pub caller: Option<usize>,
     pub form: Form,
-    /// The last part is the name. A leading "" pins the path to the workspace root.
+    /// The last part is the name. A leading "" starts the path at the workspace root.
     pub path: Vec<String>,
     pub line: usize,
 }
@@ -106,6 +107,7 @@ pub(super) fn extract(path: &str, lang: Lang, src: &str) -> Parsed {
         src,
         lang: lang.family(),
         dir: path.split('/').rev().skip(1).map(str::to_owned).collect(),
+        file: file_parts(path).pop().unwrap_or_default(),
         frames: vec![Frame { depth: usize::MAX, place: Place::Module, caller: None, owner: None, names: 0, locals: vec![] }],
         names: vec![],
         locals: HashMap::new(),
@@ -157,6 +159,8 @@ struct Walk<'s> {
     lang: Lang,
     /// Folder of the file, one part per entry.
     dir: Vec<String>,
+    /// File name without its extension.
+    file: String,
     frames: Vec<Frame>,
     names: Vec<String>,
     /// Local names in open scopes. A call through one of them has no known target.
@@ -344,11 +348,6 @@ impl<'s> Walk<'s> {
                 c.path.drain(..c.path.len() - 1);
                 c.form = Form::Method;
             }
-            if self.lang == Lang::Rust {
-                let skip = c.path.iter().take_while(|p| matches!(p.as_str(), "crate" | "$crate" | "self" | "super"));
-                let skip = skip.count().min(c.path.len() - 1);
-                c.path.drain(..skip);
-            }
         }
         // Of several TypeScript overloads keep the one with a body, or else the first.
         let mut seen: HashSet<String> =
@@ -457,8 +456,31 @@ impl<'s> Walk<'s> {
         if path.len() == 2 && path[0] == "Self" {
             self.method(at, true);
         } else {
+            let path = self.rust_rooted(path);
             self.call(at, Form::Path, path);
         }
+    }
+
+    /// `crate::a`, `self::a` and `super::a` as a path from the workspace root.
+    fn rust_rooted(&self, path: Vec<String>) -> Vec<String> {
+        let lead = path.iter().take_while(|p| matches!(p.as_str(), "crate" | "$crate" | "self" | "super")).count();
+        if lead == 0 {
+            return path;
+        }
+        let mut base = self.dir.clone();
+        let own_crate = self.dir.last().is_some_and(|d| matches!(d.as_str(), "tests" | "examples" | "benches" | "bin"));
+        let in_crate = path[0].ends_with("crate");
+        if !is_index(&self.file) && (own_crate || !in_crate) {
+            base.push(self.file.clone());
+        }
+        if !in_crate {
+            let modules = self.frames[1..].iter().filter(|f| f.place == Place::Module);
+            base.extend(modules.filter_map(|f| self.names.get(f.names).cloned()));
+            base.truncate(base.len().saturating_sub(path[..lead].iter().filter(|p| *p == "super").count()));
+        } else if let Some(src) = base.iter().rposition(|d| d == "src").filter(|_| !own_crate) {
+            base.truncate(src + 1);
+        }
+        [&[String::new()], base.as_slice(), &path[lead..]].concat()
     }
 
     fn rust_path(&self, mut n: Node) -> Vec<String> {
@@ -540,17 +562,17 @@ impl<'s> Walk<'s> {
                     let mut path = join(self.rust_path(p));
                     // `use a::{self as b}` names the module itself.
                     path.truncate(path.iter().rposition(|p| p != "self").map_or(1, |i| i + 1));
-                    self.imports.insert(self.text(alias).to_owned(), path);
+                    self.imports.insert(self.text(alias).to_owned(), self.rust_rooted(path));
                 }
             }
             "self" => {
                 if let Some(name) = before.last() {
-                    self.imports.insert(name.clone(), before.to_vec());
+                    self.imports.insert(name.clone(), self.rust_rooted(before.to_vec()));
                 }
             }
             "identifier" | "scoped_identifier" => {
                 let path = join(self.rust_path(n));
-                self.imports.insert(path.last().cloned().unwrap_or_default(), path);
+                self.imports.insert(path.last().cloned().unwrap_or_default(), self.rust_rooted(path));
             }
             _ => {}
         }
