@@ -398,7 +398,8 @@ impl Agent<'_> {
         let id = self.store.record(&draft, self.embedder)?;
         let atom = self.store.atom(&id)?;
         if atom.anchors.iter().all(|a| a.is_fresh(self.tools.root())) {
-            return Ok(format!("saved note {id}"));
+            let lost = if atom.content.contains("[REDACTED]") { ", but parts that looked like secrets were removed" } else { "" };
+            return Ok(format!("saved note {id}{lost}"));
         }
         // The same note was saved before and its files have changed since.
         let paths: Vec<_> = atom.anchors.iter().map(|a| a.path.as_str()).collect();
@@ -825,6 +826,16 @@ mod long_session_tests {
         let reply = save(bare);
         assert!(reply.contains("out of date") && reply.contains("m0.rs"), "{reply}");
         assert!(save(full).starts_with("saved"));
+    }
+
+    #[test]
+    fn saving_a_note_says_when_a_part_was_removed() {
+        for (note, whole) in [("login takes token: OAuth2Token)", true), ("the admin password: correcthorse99", false)] {
+            let (dir, mut store) = setup(0, 0);
+            let (_, sent) = scripted(dir.path(), &mut store, 32_768, 1.0, move |n, _| (n == 0).then(|| ("memory_save", json!({"content": note, "kind": "fact"}))));
+            let reply = text(sent.last().unwrap().last().unwrap());
+            assert!(reply.starts_with("saved note") && reply.contains("removed") != whole, "{reply}");
+        }
     }
 
     #[test]

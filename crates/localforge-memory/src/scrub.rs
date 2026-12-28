@@ -81,7 +81,7 @@ pub fn scrub(text: &str) -> (String, usize) {
     for re in KEYED.iter() {
         out = re
             .replace_all(&out, |c: &Captures| {
-                let count = c[1].ends_with("TOKENS=") && c[0][c[1].len()..].bytes().all(|b| b.is_ascii_digit());
+                let count = is_count(&c[1]) && c[0][c[1].len()..].bytes().all(|b| b.is_ascii_digit());
                 if count || is_database_key(&c[1]) || c[0].contains(MASK) {
                     return c[0].to_owned();
                 }
@@ -93,7 +93,8 @@ pub fn scrub(text: &str) -> (String, usize) {
     }
     out = NAMED
         .replace_all(&out, |c: &Captures| {
-            if c[0].contains(MASK) || !is_secret_value(&c[2]) {
+            let rest = &out[c.get(0).map_or(0, |m| m.end())..];
+            if c[0].contains(MASK) || !is_secret_value(&c[2]) || is_type_or_folder(&c[1], &c[2], rest) {
                 return c[0].to_owned();
             }
             hits += 1;
@@ -119,16 +120,40 @@ fn is_database_key(name: &str) -> bool {
     ["PRIMARY_KEY", "FOREIGN_KEY", "PARTITION_KEY", "SORT_KEY"].iter().any(|k| name.ends_with(k))
 }
 
+/// A setting that holds a number of tokens, such as MAX_TOKENS or TOKEN_LIMIT.
+fn is_count(name: &str) -> bool {
+    name.ends_with("TOKENS=")
+        || name.contains("TOKEN") && ["_LIMIT=", "_COUNT=", "_PER_"].iter().any(|w| name.contains(w))
+}
+
+/// Code such as `token: OAuth2Token) -> bool`, or the folder in `PWD=/srv/app1`. A password
+/// can look like a type name too, but then it usually ends in its digits.
+fn is_type_or_folder(name: &str, value: &str, rest: &str) -> bool {
+    let end = value.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(value.len());
+    let (word, after) = value.split_at(end);
+    let after = if after.is_empty() { rest.trim_start_matches(' ') } else { after };
+    let is_type = name.trim_end().ends_with(':')
+        && word.starts_with(|c: char| c.is_ascii_uppercase())
+        && word.ends_with(|c: char| c.is_ascii_alphabetic())
+        && has_words(word)
+        && after.starts_with([')', ',', '>', '=']);
+    is_type || name.ends_with("PWD=") && value.starts_with('/')
+}
+
+/// Words in a long CamelCase name make long runs of small letters. Random text does not.
+fn has_words(s: &str) -> bool {
+    let runs = s.split(|c: char| !c.is_ascii_lowercase()).filter(|r| !r.is_empty());
+    let (n, letters) = runs.fold((0, 0), |(n, l), r| (n + 1, l + r.len()));
+    letters * 2 > n * 5
+}
+
 /// Mixed-case strings with digits and high entropy. Hex digests (git SHAs, blake3)
 /// are deliberately left alone because the engine depends on them.
 fn looks_random(s: &str) -> bool {
     let digits = s.bytes().filter(u8::is_ascii_digit).count();
     let upper = s.bytes().any(|b| b.is_ascii_uppercase());
     let lower = s.bytes().any(|b| b.is_ascii_lowercase());
-    // Words in a long CamelCase name make long runs of small letters. Random text does not.
-    let runs = s.split(|c: char| !c.is_ascii_lowercase()).filter(|r| !r.is_empty());
-    let (n, letters) = runs.fold((0, 0), |(n, l), r| (n + 1, l + r.len()));
-    digits >= 3 && upper && lower && letters * 2 <= n * 5 && entropy(s) >= 4.2
+    digits >= 3 && upper && lower && !has_words(s) && entropy(s) >= 4.2
 }
 
 fn entropy(s: &str) -> f64 {
@@ -242,6 +267,31 @@ mod tests {
             "AbstractSingletonProxyFactoryBean2Test3Impl4Cases",
         ] {
             assert_eq!(scrub(text), (text.to_owned(), 0));
+        }
+    }
+
+    #[test]
+    fn leaves_types_folders_and_limits_alone() {
+        for text in [
+            "pub fn login(token: OAuth2Token) -> bool",
+            "function refresh(token: OAuth2Token): Promise<void>",
+            "def check(secret: Ed25519PrivateKey, n: int = 1):",
+            "def check(secret: Sha256Digest = None):",
+            "set PWD=/srv/app1/current first",
+            "TOKEN_LIMIT=128000 works",
+            "TOKENS_PER_MINUTE=100000",
+        ] {
+            assert_eq!(scrub(text), (text.to_owned(), 0));
+        }
+        for text in [
+            "password: Winter2024",
+            "the admin login (user: root, password: Winter2024)",
+            "{token: XK9mP2vL5nQ8wR, n: 1}",
+            "def login(token=\"Winter2024\")",
+            "Pwd=Winter2024;",
+            "OTP_TOKEN=12345678",
+        ] {
+            assert_eq!(scrub(text).1, 1, "{text}");
         }
     }
 }
