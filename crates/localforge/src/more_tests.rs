@@ -151,6 +151,34 @@ fn many_outputs_in_one_step_share_a_quarter_of_the_window() {
     assert!(total < 32_768 / 4 + 12 * 220, "{total}");
 }
 
+#[test]
+fn restored_text_is_never_cut_by_other_calls_in_the_step() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..6 {
+        std::fs::write(dir.path().join(format!("m{i}.rs")), format!("let v{i} = {i};\n").repeat(270)).unwrap();
+    }
+    let step = |list: Vec<(&str, Value)>| {
+        let mut reply = calls("", json!({}));
+        let list = list.iter().enumerate().map(|(i, (name, args))| {
+            json!({"id": format!("c{i}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}})
+        });
+        reply["choices"][0]["message"]["tool_calls"] = list.collect();
+        reply
+    };
+    let read = |i: usize| ("read_file", json!({"path": format!("m{i}.rs")}));
+    let restore = |turn: usize| ("restore_turn", json!({"turn": turn}));
+    let mut replies: Vec<Value> = (0..4).map(|i| step(vec![read(i)])).collect();
+    replies.push(step([3, 5, 7, 9].map(restore).into()));
+    replies.push(step(vec![read(4), read(5), restore(3)]));
+    replies.push(says("ok"));
+    let (_, reqs) = run_in(8192, replies, dir.path(), &mut store(), 9);
+    let m = reqs.last().unwrap()["messages"].as_array().unwrap();
+    // All four are still in view, so the step adds four short pointers.
+    assert!(m[11..15].iter().all(|m| m["content"].as_str().unwrap().starts_with("[SAME AS turn=")), "{:?}", &m[11..15]);
+    // Two files leave too little room for a third text of that size.
+    assert!(m[18]["content"].as_str().unwrap().contains("call restore_turn(3) again on its own"), "{}", m[18]);
+}
+
 fn toy(extra: &[(&str, Meta)]) -> Gguf {
     let mut meta: std::collections::BTreeMap<String, Meta> = [
         ("block_count", 4), ("embedding_length", 64), ("attention.head_count", 8),
