@@ -31,7 +31,7 @@ const SKIP_DIRS: &[&str] = &[".git", ".localforge", "target", "node_modules", "d
 const LINK_BATCH: usize = 5_000;
 
 /// Change this when the tables or the extractor change. Old indexes are then rebuilt.
-const VERSION: &str = "1";
+const VERSION: &str = "2";
 
 const DROP: &str = "DROP TABLE IF EXISTS code_edges; DROP TABLE IF EXISTS code_calls;
 DROP TABLE IF EXISTS code_symbols; DROP TABLE IF EXISTS code_files;";
@@ -785,6 +785,19 @@ mod tests {
         assert!(p.callers("f").is_empty(), "f is a parameter");
         assert_eq!((r.calls, r.linked, r.ambiguous), (6, 2, 1));
         assert_eq!(p.store.code_similar("p", "ru", 9).unwrap(), ["A::run", "B::run"]);
+    }
+
+    #[test]
+    fn an_exact_path_beats_a_longer_one() {
+        let mut p = Project::new(&[
+            ("cart.py", "class Cart:\n    def total(self):\n        pass\n\ndef total(items):\n    pass\n"),
+            ("app.py", "from cart import total\n\ndef run():\n    total([])\n"),
+            ("src/store/mod.rs", "pub struct Store;\nimpl Store { pub fn open() {} }\npub fn open() {}\n"),
+            ("src/main.rs", "mod store;\nfn main() { store::open(); }\n"),
+        ]);
+        p.index();
+        assert_eq!(p.callers("total"), ["app.py:4 run 0.8 cart.py:total"]);
+        assert_eq!(p.callers("open"), ["src/main.rs:2 main 0.8 src/store/mod.rs:open"]);
     }
 
     #[test]

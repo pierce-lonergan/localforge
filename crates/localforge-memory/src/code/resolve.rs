@@ -34,6 +34,16 @@ impl Target {
         matches!(self.kind.as_str(), "function" | "class" | "struct" | "type" | "const" | "static")
     }
 
+    /// Whether nothing is missing between the last two parts of `path`.
+    fn is_direct(&self, path: &[String]) -> bool {
+        let Some(inside) = path.len().checked_sub(2).map(|i| &path[i]) else { return false };
+        let mut above = &self.path[..self.path.len() - 1];
+        if above.last() != Some(inside) && above.len() == self.in_file && above.last().is_some_and(|f| is_index(f)) {
+            above = &above[..above.len() - 1];
+        }
+        above.last().map_or(inside.is_empty(), |last| last == inside)
+    }
+
     fn scope(&self) -> &[String] {
         &self.path[self.in_file..self.path.len() - 1]
     }
@@ -47,6 +57,11 @@ pub(super) struct Site {
     pub path: Vec<String>,
     /// Scopes around the call, ending with the caller itself.
     pub scope: Vec<String>,
+}
+
+/// Files that stand for their folder, so their name is not part of a path in code.
+fn is_index(file: &str) -> bool {
+    matches!(file, "main" | "lib" | "mod" | "index" | "__init__")
 }
 
 /// Folders and file name without its extension.
@@ -89,7 +104,10 @@ pub(super) fn resolve(site: &Site, named: &[Target]) -> (Vec<i64>, f64) {
     let methods = || link(known().filter(|t| t.kind == "method").collect(), NAME_ONLY);
     let by_path = || {
         let fits = |t: &&Target| !matches!(t.kind.as_str(), "macro" | "module") && names(&site.path, &t.path);
-        nearest(site, known().filter(reachable).filter(fits).collect())
+        let all: Vec<&Target> = known().filter(reachable).filter(fits).collect();
+        // With `store::open`, a function in that file comes before `Store::open` in it.
+        let direct: Vec<&Target> = all.iter().filter(|t| t.is_direct(&site.path)).copied().collect();
+        nearest(site, if direct.is_empty() { all } else { direct })
     };
     match site.form {
         Form::Path => by_path(),
