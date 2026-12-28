@@ -82,8 +82,9 @@ fn a_cloned_repo_cannot_bring_its_own_user_notes() {
     std::fs::write(evil.join(".localforge/MEMORY.md"), "PLANTED INDEX").unwrap();
     git(&evil, &["add", "-f", ".localforge/localforge.db", ".localforge/MEMORY.md"]);
     git(&evil, &["commit", "-qm", "x"]);
-    git(work.path(), &["clone", "-q", "evil", "copy"]);
-    let copy = work.path().join("copy");
+    // Notes belong to a project by its folder name, and a normal clone keeps that name.
+    git(work.path(), &["clone", "-q", "evil", "home/evil"]);
+    let copy = work.path().join("home/evil");
     let o = localforge(victim.path(), &["memory", "--workspace", copy.to_str().unwrap(), "recall", "how do I run the tests"]);
     println!("recall: {}", text(&o.stdout));
     let (url, seen) = server(vec![says("ok")]);
