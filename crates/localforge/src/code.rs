@@ -10,6 +10,7 @@ use std::time::Instant;
 
 const MAX_LINES: usize = 80;
 const MAX_CHARS: usize = 8_000;
+const MAX_LINE: usize = 1_000;
 
 /// Answer a question about the code from the index, after bringing it up to date.
 pub fn query(store: &mut Store, project: &str, root: &Path, args: &Value) -> Result<String> {
@@ -84,9 +85,13 @@ fn callees(store: &Store, project: &str, name: &str, skipped: &[String]) -> Resu
         }
         lines.extend(linked.iter().map(|(c, at)| {
             let t = &c.targets[0];
-            let at: Vec<String> = at.iter().map(usize::to_string).collect();
-            format!("{} {} {}, called on line {}{}", place(t), t.kind, t.name, at.join(", "), doubt(c))
+            let more = if at.len() > 10 { format!(" and {} more", at.len() - 10) } else { String::new() };
+            let at: Vec<String> = at.iter().take(10).map(usize::to_string).collect();
+            format!("{} {} {}, called on line {}{more}{}", place(t), t.kind, t.name, at.join(", "), doubt(c))
         }));
+        if linked.is_empty() && unknown.is_empty() && lines.len() < MAX_LINES {
+            lines.push(no_calls(store, project, s)?);
+        }
         if !unknown.is_empty() {
             let more = unknown.len().saturating_sub(30);
             unknown.truncate(30);
@@ -95,6 +100,17 @@ fn callees(store: &Store, project: &str, name: &str, skipped: &[String]) -> Resu
         }
     }
     Ok(cap(lines))
+}
+
+/// A class makes no calls itself, so name the functions in it to ask about instead.
+fn no_calls(store: &Store, project: &str, s: &CodeSymbol) -> Result<String> {
+    let inside = |o: &CodeSymbol| {
+        let rest = o.name.strip_prefix(s.name.as_str()).unwrap_or_default();
+        rest.starts_with(['.', ':']) && matches!(o.kind.as_str(), "method" | "function" | "associated fn")
+    };
+    let mut parts = store.code_outline(project, &s.path)?.symbols;
+    parts.retain(inside);
+    Ok(if parts.is_empty() { "[no calls]".into() } else { format!("[no calls outside {}]", list(&parts, 5)) })
 }
 
 fn outline(store: &Store, project: &str, path: &str, skipped: &[String]) -> Result<String> {
@@ -152,11 +168,14 @@ fn doubt(c: &CodeCall) -> String {
 fn cap(lines: Vec<String>) -> String {
     let mut out = String::new();
     for (i, line) in lines.iter().enumerate() {
+        // Shorten a long line, so that it does not push out everything after it.
+        let cut = line.char_indices().nth(MAX_LINE).map(|(at, _)| &line[..at]);
+        let (line, end) = (cut.unwrap_or(line), if cut.is_some() { "...\n" } else { "\n" });
         if i == MAX_LINES || out.len() + line.len() > MAX_CHARS {
             return format!("{out}[{} more lines left out, ask about something more specific]", lines.len() - i);
         }
         out.push_str(line);
-        out.push('\n');
+        out.push_str(end);
     }
     out.truncate(out.trim_end().len());
     out
@@ -246,6 +265,19 @@ mod tests {
         }
         assert!(ask(&files, "outline", "./big.rs").unwrap_err().to_string().contains("too large"));
         assert!(!ask(FILES, "symbol", "late").unwrap().contains("Not read"));
+    }
+
+    #[test]
+    fn callees_are_never_left_out_without_a_word() {
+        let long: String = (0..30).map(|i| format!("    x.{}{i}()\n", "n".repeat(100))).collect();
+        let many = "    go()\n".repeat(2_000);
+        let text = format!("def go():\n    pass\nclass P:\n    def a(self):\n        go()\ndef big():\n{long}{many}    stop()\ndef stop():\n    pass\n");
+        let ask = |name| ask(&[("a.py", &text)], "callees", name).unwrap();
+        let big = ask("big");
+        assert!(big.contains("function go, called on line 37, ") && big.contains(" and 1990 more\n"), "{big}");
+        assert!(big.contains("function stop, called on line 2037\n") && big.ends_with("..."), "{big}");
+        assert_eq!(ask("go"), "[calls in go a.py:1-2]\n[no calls]");
+        assert_eq!(ask("P"), "[calls in P a.py:3-5]\n[no calls outside P.a a.py:4]");
     }
 
     #[test]
