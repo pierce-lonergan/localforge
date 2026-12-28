@@ -306,14 +306,13 @@ impl Tools {
             std::fs::write(&full, replace)?;
             return Ok(format!("created {path}"));
         }
-        let old = read_text(&full)?;
-        let crlf = old.contains("\r\n");
+        let raw = read_text(&full)?;
         let unix = |s: &str| s.replace("\r\n", "\n");
-        let old = unix(&old);
+        let old = unix(&raw);
         let new = apply_edit(&old, &unix(search), &unix(replace))?;
         let shown = changed_lines(&old, &new);
         self.allow_edit(path, &full, &shown)?;
-        std::fs::write(&full, if crlf { new.replace('\n', "\r\n") } else { new })?;
+        std::fs::write(&full, restore_endings(&raw, &new))?;
         Ok(format!("edited {path}. Check that this part now reads as intended:\n{shown}"))
     }
 
@@ -527,6 +526,20 @@ fn changed_lines(old: &str, new: &str) -> String {
     format!("[lines {}-{to} of {}]\n{}", from + 1, b.len(), b[from..to].join("\n"))
 }
 
+/// Bring back the Windows line endings of `old`. Lines before and after the edit keep the
+/// ending they had, and the edit gets the one that most of the file uses.
+fn restore_endings(old: &str, new: &str) -> String {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.split_inclusive('\n').collect(), new.split_inclusive('\n').collect());
+    let same = |(x, y): &(&&str, &&str)| x.replace("\r\n", "\n") == **y;
+    let head = a.iter().zip(&b).take_while(same).count();
+    let rest = a.len().min(b.len()) - head;
+    let tail = a.iter().rev().zip(b.iter().rev()).take(rest).take_while(same).count();
+    let edit = b[head..b.len() - tail].concat();
+    let windows = old.matches("\r\n").count() * 2 > old.matches('\n').count();
+    let edit = if windows { edit.replace('\n', "\r\n") } else { edit };
+    [a[..head].concat(), edit, a[a.len() - tail..].concat()].concat()
+}
+
 /// Replace `search` with `replace`. If there is no exact match, compare lines without
 /// their indentation, since small models often get that wrong. Never guesses between
 /// several matches.
@@ -649,6 +662,23 @@ mod tests {
         std::fs::write(d.path().join("w.txt"), "a\r\nb\r\n").unwrap();
         call(&mut t, "edit_file", json!({"path": "w.txt", "search": "a\nb", "replace": "a\nc"})).unwrap();
         assert_eq!(std::fs::read_to_string(d.path().join("w.txt")).unwrap(), "a\r\nc\r\n");
+    }
+
+    #[test]
+    fn an_edit_keeps_the_line_endings_of_other_lines() {
+        let (mut t, d) = tools(true);
+        for (before, after) in [
+            ("a\nb\r\nold\nc\nd", "a\nb\r\nnew\nmore\nc\nd"),
+            ("a\r\nb\nold\r\nc\r\n", "a\r\nb\nnew\r\nmore\r\nc\r\n"),
+            ("same\r\nold\nsame\n", "same\r\nnew\nmore\nsame\n"),
+        ] {
+            std::fs::write(d.path().join("w.txt"), before).unwrap();
+            call(&mut t, "edit_file", json!({"path": "w.txt", "search": "old", "replace": "new\nmore"})).unwrap();
+            assert_eq!(std::fs::read_to_string(d.path().join("w.txt")).unwrap(), after);
+        }
+        std::fs::write(d.path().join("w.txt"), "x\r\nx\nx\n").unwrap();
+        call(&mut t, "edit_file", json!({"path": "w.txt", "search": "x\nx\nx\n", "replace": "x\n"})).unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join("w.txt")).unwrap(), "x\r\n");
     }
 
     #[test]
