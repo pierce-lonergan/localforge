@@ -13,7 +13,7 @@ use crate::{MemoryError, Result};
 use extract::{Form, Lang, Parsed};
 use resolve::{Site, Target};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Defined in the file that calls it.
@@ -169,7 +169,8 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         let mut report = IndexReport::default();
         let mut seen = HashSet::new();
-        for (path, full) in source_files(root)? {
+        let found = source_files(root)?;
+        for (path, full) in found.files {
             let (Some(lang), Some(text)) = (Lang::of(&path), read_source(&full)) else {
                 report.skipped += 1;
                 continue;
@@ -187,9 +188,25 @@ impl Store {
             tx.commit()?;
             report.removed += 1;
         }
-        let mut named = Named::default();
+        self.note_crates(project, &found.crates)?;
+        let mut named = Named { crates: found.crates, ..Named::default() };
         while self.link_calls(project, &mut named)? {}
         self.count(project, report)
+    }
+
+    /// Link all paths in Rust code again if a crate was added, moved or renamed.
+    fn note_crates(&mut self, project: &str, crates: &BTreeMap<String, String>) -> Result<()> {
+        let (key, now) = (format!("code_crates {project}"), serde_json::to_string(crates)?);
+        let sql = "SELECT value FROM meta WHERE key = ?1";
+        let before: Option<String> = self.conn.query_row(sql, [&key], |r| r.get(0)).optional()?;
+        if before.as_deref().unwrap_or("{}") != now {
+            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let sql = format!("UPDATE code_calls SET linked = 0 WHERE form = ?2 AND file IN {PROJECT_FILES}");
+            tx.execute(&sql, params![project, Form::Path as i64])?;
+            tx.execute("INSERT OR REPLACE INTO meta VALUES (?1, ?2)", [key, now])?;
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     /// Definitions called `name`. It can include scopes, modules or folders, as in
@@ -408,13 +425,13 @@ impl Store {
         // Another process may have changed the definitions since the last batch.
         let version: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         if named.version != version {
-            *named = Named { version, targets: HashMap::new() };
+            (named.version, named.targets) = (version, HashMap::new());
         }
         for (id, caller, name, site) in &todo {
             if !named.targets.contains_key(name) {
                 named.targets.insert(name.clone(), targets(&tx, project, name)?);
             }
-            let (found, confidence) = site.as_ref().map_or((vec![], 0.0), |s| resolve::resolve(s, &named.targets[name]));
+            let (found, confidence) = site.as_ref().map_or((vec![], 0.0), |s| named.resolve(s, name));
             tx.prepare_cached("DELETE FROM code_edges WHERE call = ?1")?.execute([id])?;
             for callee in found {
                 tx.prepare_cached("INSERT INTO code_edges VALUES (?1, ?2, ?3, ?4)")?
@@ -449,6 +466,23 @@ impl Store {
 struct Named {
     version: i64,
     targets: HashMap<String, Vec<Target>>,
+    crates: BTreeMap<String, String>,
+}
+
+impl Named {
+    fn resolve(&self, site: &Site, name: &str) -> (Vec<i64>, f64) {
+        let targets = &self.targets[name];
+        // `my_crate::a::b()` in a test or a binary starts at the source folder of that crate.
+        if let (Lang::Rust, Form::Path, Some(src)) = (site.lang, site.form, self.crates.get(&site.path[0])) {
+            let src = src.split('/').filter(|p| !p.is_empty()).map(resolve::same_dash);
+            let path = std::iter::once(String::new()).chain(src).chain(site.path[1..].iter().cloned()).collect();
+            let found = resolve::resolve(&Site { path, scope: vec![], ..*site }, targets);
+            if !found.0.is_empty() {
+                return found;
+            }
+        }
+        resolve::resolve(site, targets)
+    }
 }
 
 /// Mark calls to `name` so that they are linked again.
@@ -516,16 +550,46 @@ fn query_path(name: &str) -> Vec<String> {
     keep.map(|(_, p)| (*p).to_owned()).collect()
 }
 
-/// Source files as (path from the root, full path), sorted. Links are not followed.
-fn source_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let mut files = Vec::new();
+/// The name of a crate in code and the folder of its source, from its Cargo.toml.
+fn read_crate(folder: &str, manifest: &str) -> Option<(String, String)> {
+    let (mut section, mut package, mut lib, mut path) = ("", None, None, "src/lib.rs");
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line;
+        } else if let Some((key, value)) = line.split_once('=') {
+            let Some(value) = value.split(['"', '\'']).nth(1) else { continue };
+            match (section, key.trim()) {
+                ("[package]", "name") => package = Some(value),
+                ("[lib]", "name") => lib = Some(value),
+                ("[lib]", "path") => path = value,
+                _ => {}
+            }
+        }
+    }
+    let src = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    Some((resolve::same_dash(lib.or(package)?), format!("{folder}{src}")))
+}
+
+#[derive(Default)]
+struct Found {
+    /// Source files as (path from the root, full path), sorted.
+    files: Vec<(String, PathBuf)>,
+    /// Rust crates by name, with the folder of their source.
+    crates: BTreeMap<String, String>,
+}
+
+/// Walk the project. Links are not followed.
+fn source_files(root: &Path) -> Result<Found> {
+    let mut found = Found::default();
     let mut folders = vec![(String::new(), std::fs::read_dir(root)?)];
     while let Some((base, entries)) = folders.pop() {
         for e in entries.flatten() {
             let (Ok(kind), Ok(name)) = (e.file_type(), e.file_name().into_string()) else { continue };
             let path = format!("{base}{name}");
             if kind.is_file() && Lang::of(&path).is_some() {
-                files.push((path, e.path()));
+                found.files.push((path, e.path()));
+            } else if kind.is_file() && name == "Cargo.toml" {
+                found.crates.extend(read_source(&e.path()).and_then(|t| read_crate(&base, &t)));
             } else if kind.is_dir() && !SKIP_DIRS.contains(&name.as_str()) {
                 if let Ok(entries) = std::fs::read_dir(e.path()) {
                     folders.push((format!("{path}/"), entries));
@@ -533,8 +597,8 @@ fn source_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
             }
         }
     }
-    files.sort();
-    Ok(files)
+    found.files.sort();
+    Ok(found)
 }
 
 fn read_source(path: &Path) -> Option<String> {
@@ -822,6 +886,25 @@ mod tests {
         assert_eq!(p.callers("send"), ["src/net.rs:8 tests::t 0.9 src/net.rs:send"]);
         assert_eq!(p.callers("setup"), ["tests/it.rs:2 one 0.9 tests/it.rs:setup"]);
         assert_eq!(p.callers("low"), ["lib.rs:1 top 0.9 lib.rs:low"]);
+    }
+
+    #[test]
+    fn calls_into_a_crate_are_found_by_its_name() {
+        let mut p = Project::new(&[
+            ("Cargo.toml", "[package]\nname = \"my-tool\" # not the folder\n"),
+            ("src/lib.rs", "pub mod store;\npub fn launch() {}\n"),
+            ("src/store.rs", "pub struct Store;\nimpl Store { pub fn open() {} }\npub fn wipe() {}\n"),
+            ("src/main.rs", "use my_tool::store::{Store, wipe};\nfn main() {\n    my_tool::launch();\n    Store::open();\n    wipe();\n    other::launch();\n}\n"),
+            ("tests/it.rs", "use my_tool::launch;\nfn t() { launch(); }\n"),
+        ]);
+        p.index();
+        assert_eq!(p.callers("launch"), ["src/main.rs:3 main 0.8 src/lib.rs:launch", "tests/it.rs:2 t 0.8 src/lib.rs:launch"]);
+        assert_eq!(p.callers("Store::open"), ["src/main.rs:4 main 0.8 src/store.rs:Store::open"]);
+        assert_eq!(p.callers("wipe"), ["src/main.rs:5 main 0.8 src/store.rs:wipe"]);
+        // Only the manifest changes here, so the calls have to be linked again.
+        p.write("Cargo.toml", "[package]\nname = \"tool\"\n[lib]\nname = \"other\"\n");
+        assert_eq!(p.index().updated, 0);
+        assert_eq!(p.callers("launch"), ["src/main.rs:6 main 0.8 src/lib.rs:launch"]);
     }
 
     #[test]
