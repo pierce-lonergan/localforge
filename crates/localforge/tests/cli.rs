@@ -39,6 +39,7 @@ fn tiny_model() -> Vec<u8> {
 
 #[test]
 fn the_model_server_stops_when_localforge_is_killed_or_done() {
+    let mut launches = Vec::new();
     for kill in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("m.gguf");
@@ -74,5 +75,8 @@ fn the_model_server_stops_when_localforge_is_killed_or_done() {
             assert!(ended.elapsed() < Duration::from_secs(10), "the server is still running (kill: {kill})");
             std::thread::sleep(Duration::from_millis(100));
         }
+        launches.push(std::fs::read_to_string(dir.path().join("launch")).unwrap());
     }
+    assert!(launches.iter().all(|l| l.starts_with("127.0.0.1 ")), "other machines can reach the server");
+    assert_ne!(launches[0], launches[1], "the key has to be new for each launch");
 }

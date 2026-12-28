@@ -616,6 +616,17 @@ mod tests {
     }
 
     #[test]
+    fn the_database_refuses_untrusted_rules_and_keeps_the_source_session() {
+        let (mut s, e) = setup();
+        let mut rule = draft("run the linter first", Trust::UserAuthored);
+        (rule.kind, rule.source_session) = (AtomKind::Rule, Some("s1".into()));
+        let id = s.record(&rule, &e).unwrap();
+        assert!(s.conn.execute("UPDATE atoms SET trust = 'untrusted_ext' WHERE id = ?1", [&id]).is_err());
+        let sql = "SELECT source_session FROM atoms WHERE id = ?1";
+        assert_eq!(s.conn.query_row(sql, [&id], |r| r.get::<_, String>(0)).unwrap(), "s1");
+    }
+
+    #[test]
     fn a_fact_can_change_and_change_back_with_history_intact() {
         let (mut s, e) = setup();
         let (a, b) = (draft("db is postgres", Trust::UserAuthored), draft("db is sqlite", Trust::UserAuthored));

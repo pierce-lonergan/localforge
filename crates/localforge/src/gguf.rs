@@ -275,6 +275,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_output_head_is_its_own_tensor_or_the_embeddings() {
+        assert_eq!(read(sample()).unwrap().head_bytes, 64);
+        let (mut old, mut new) = (vec![], vec![]);
+        s(&mut old, "blk.0.x");
+        s(&mut new, "output.weight");
+        let b = sample();
+        let at = b.windows(old.len()).position(|w| w == old).unwrap();
+        let g = read([&b[..at], &new, &b[at + old.len()..]].concat()).unwrap();
+        assert_eq!((g.other_bytes, g.head_bytes), (96, 32));
+    }
+
+    #[test]
     fn damaged_files_give_errors_not_panics() {
         let good = sample();
         for cut in 0..good.len() - 160 {

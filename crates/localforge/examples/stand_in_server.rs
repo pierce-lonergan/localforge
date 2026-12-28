@@ -13,6 +13,8 @@ fn main() {
     let port = after("--port");
     let server = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
     let note = std::path::Path::new(&after("-m")).with_file_name("port");
+    let launch = format!("{} {}", after("--host"), std::env::var("LLAMA_API_KEY").unwrap());
+    std::fs::write(note.with_file_name("launch"), launch).unwrap();
     std::fs::write(note, port).unwrap();
     for mut s in server.incoming().flatten() {
         std::thread::spawn(move || {

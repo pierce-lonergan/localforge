@@ -175,21 +175,36 @@ mod tests {
         println!("FOUND={:?}", find_binary(None));
     }
 
+    /// What `find_binary` prints in a process with these settings.
+    fn found(folder: &Path, path: &std::ffi::OsStr, local: &Path) -> String {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "server::tests::print_found_server", "--ignored", "--nocapture"])
+            .current_dir(folder)
+            .env("PATH", path)
+            .env("LOCALAPPDATA", local)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     #[test]
     fn the_current_folder_is_not_searched_for_llama_server() {
         let (repo, empty) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         std::fs::write(repo.path().join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)), "x").unwrap();
         for entry in ["", "."] {
             let path = std::env::join_paths([empty.path().as_os_str(), std::ffi::OsStr::new(entry)]).unwrap();
-            let out = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "server::tests::print_found_server", "--ignored", "--nocapture"])
-                .current_dir(repo.path())
-                .env("PATH", path)
-                .env("LOCALAPPDATA", empty.path())
-                .output()
-                .unwrap();
-            let text = String::from_utf8_lossy(&out.stdout);
+            let text = found(repo.path(), &path, empty.path());
             assert!(text.contains("FOUND=None"), "PATH entry {entry:?}: {text}");
         }
+    }
+
+    #[test]
+    fn the_copy_that_ships_with_ollama_is_found() {
+        let (local, empty) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = local.path().join("Programs/Ollama/lib/ollama");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)), "x").unwrap();
+        let text = found(empty.path(), empty.path().as_os_str(), local.path());
+        assert!(text.contains("FOUND=Some") && text.contains("Ollama"), "{text}");
     }
 }

@@ -105,6 +105,27 @@ fn find(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
 }
 
 #[test]
+fn commands_are_declined_without_a_terminal_or_yes() {
+    let (d, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (url, seen) = server(vec![call("run_command", json!({"command": "echo ran > ran.txt"})), says("ok")]);
+    let r = localforge(home.path(), &["run", "x", "--url", &url, "--workspace", d.path().to_str().unwrap()]);
+    assert!(r.status.success(), "{r:?}");
+    let answer = seen.lock().unwrap()[1]["messages"][3]["content"].to_string();
+    assert!(answer.contains("the user declined") && !d.path().join("ran.txt").exists(), "{answer}");
+}
+
+#[test]
+fn the_user_is_told_about_a_bad_rules_file() {
+    let (d, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for (rules, warning) in [("Built 2026-12-28 10:15".to_owned(), "will defeat caching"), ("x".repeat(70_000), "AGENTS.md is not used")] {
+        std::fs::write(d.path().join("AGENTS.md"), rules).unwrap();
+        let (url, _) = server(vec![says("ok")]);
+        let r = localforge(home.path(), &["run", "x", "--url", &url, "--workspace", d.path().to_str().unwrap()]);
+        assert!(text(&r.stderr).contains(warning), "{r:?}");
+    }
+}
+
+#[test]
 fn nothing_the_model_sends_reaches_the_terminal_raw() {
     let (d, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let esc = "\u{1b}[8m\u{1b}]52;c;ZXZpbA==\u{7}\rfake";

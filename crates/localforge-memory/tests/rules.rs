@@ -83,6 +83,22 @@ fn small_outputs_stay_calls_are_counted_and_old_twins_are_not_pointed_to() {
 }
 
 #[test]
+fn long_errors_fold_like_other_output_and_short_ones_do_not() {
+    for (tokens, folds) in [(1500, true), (900, false)] {
+        let mut ctx = WorkingContext::new(1000, SweepPolicy::for_window(65_536));
+        let mut swept = false;
+        for n in 1..=25 {
+            ctx.push(Message::new(n * 2, Role::Assistant, ""));
+            let mut m = Message::new(n * 2 + 1, Role::Tool, format!("{n:07}").repeat(tokens / 2));
+            m.is_error = true;
+            ctx.push(m);
+            swept |= ctx.maybe_sweep().is_some();
+        }
+        assert_eq!(swept, folds, "errors of {tokens} tokens");
+    }
+}
+
+#[test]
 fn the_prefix_covers_tools_caps_bytes_and_flags_uuids() {
     let make = |description: &str| {
         let tool = ToolSpec { id: 1, name: "t".into(), description: description.into(), parameters: json!({}) };
@@ -168,6 +184,38 @@ fn keyword_search_counts_and_ranks_the_best_match_first() {
 }
 
 #[test]
+fn vector_search_finds_a_word_that_is_spelled_differently() {
+    let mut n = Notes::new();
+    n.add("postgres 14");
+    assert_eq!(n.recall("postgresql", &[], &RecallOptions::default()).selected.len(), 1);
+}
+
+#[test]
+fn a_relevant_note_comes_before_one_that_is_only_different() {
+    let mut n = Notes::new();
+    let best = n.add("zookeeper quorum loss needs a broker restart");
+    let near = n.add("zookeeper quorum loss needs a broker upgrade");
+    n.add("finance reports a loss for the second quarter");
+    let opts = RecallOptions { token_budget: best.tokens + near.tokens, ..Default::default() };
+    let r = n.recall("zookeeper quorum loss broker restart", &[], &opts);
+    assert_eq!(r.selected.iter().map(|a| &a.id).collect::<Vec<_>>(), [&best.id, &near.id]);
+}
+
+#[test]
+fn a_less_trusted_copy_does_not_hide_the_users_note() {
+    let mut n = Notes::new();
+    let mut d = Notes::draft("never push to the main branch");
+    d.trust = Trust::UserAuthored;
+    let id = n.store.record(&d, &n.embedder).unwrap();
+    let mut seen = InContext::from(&n.store.atom(&id).unwrap());
+    for (trust, shown) in [(Trust::AgentInferred, 1), (Trust::UserAuthored, 0)] {
+        seen.trust = trust;
+        let r = n.recall("push to main", std::slice::from_ref(&seen), &RecallOptions::default());
+        assert_eq!(r.selected.len(), shown, "{trust:?}");
+    }
+}
+
+#[test]
 fn the_gate_drops_copies_and_keeps_new_facts() {
     let opts = RecallOptions::default();
     let mut n = Notes::new();
@@ -243,6 +291,8 @@ fn every_secret_shape_is_removed() {
         ("", format!("AIza{}", a(35))),
         ("", format!("eyJ{}.{}.{}", a(9), a(9), a(9))),
         ("Authorization: Bearer ", a(20)),
+        ("api_key = \"", a(12)),
+        ("run DB_PASSWORD=", a(12)),
         ("", "aB3dE6gH9jK2mN5pQ8sT1vW4xY7zC0fR".to_owned()),
     ] {
         assert_eq!(scrub(&format!("{before}{secret} end")).0, format!("{before}[REDACTED] end"));
