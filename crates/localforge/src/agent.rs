@@ -198,14 +198,15 @@ impl Agent<'_> {
             }
             was_empty = false;
             self.add_reply(&mut ctx, &reply)?;
+            // Reasoning models can spend the whole limit thinking, and others keep trying to
+            // write a file that does not fit.
+            cut_off = if reply.truncated { cut_off + 1 } else { 0 };
+            if cut_off > 2 {
+                bail!("three replies in a row were cut off at {} tokens; try a higher --max-output", self.options.max_output);
+            }
 
             if reply.calls.is_empty() {
                 if reply.truncated {
-                    // Reasoning models can spend the whole limit thinking.
-                    cut_off += 1;
-                    if cut_off > 2 {
-                        bail!("three replies were cut off at {} tokens; try a higher --max-output", self.options.max_output);
-                    }
                     (self.log)("the reply was cut off, asking for a shorter one".into());
                     let nudge = "Your last reply was cut off by the length limit. Think briefly, then call one tool or give your final answer.";
                     self.add(&mut ctx, Message::new(0, Role::User, nudge))?;
@@ -559,6 +560,16 @@ pub(crate) mod tests {
         let (out, reqs) = run(vec![cut.clone(), cut.clone(), cut], dir.path(), &mut store, 10);
         assert!(out.is_err_and(|e| e.to_string().contains("--max-output")));
         assert_eq!(reqs.len(), 3);
+
+        // The same for a tool call that never fits. A complete reply in between starts the count again.
+        let mut call = calls("edit_file", json!({"path": "big.rs", "search": "", "replace": "x"}));
+        call["choices"][0]["finish_reason"] = json!("length");
+        let (out, reqs) = run(vec![call.clone(); 9], dir.path(), &mut store, 9);
+        assert!(out.is_err_and(|e| e.to_string().contains("--max-output")));
+        assert_eq!(reqs.len(), 3);
+        let list = calls("list_files", json!({}));
+        let (out, _) = run(vec![call.clone(), call.clone(), list, call.clone(), call, says("done")], dir.path(), &mut store, 9);
+        assert_eq!(out.unwrap().answer, "done");
     }
 
     #[test]
