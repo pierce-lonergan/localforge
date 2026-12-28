@@ -1146,7 +1146,12 @@ mod tests {
         let mut p = Project::new(&[("a.rs", "const KEY: &str = \"sk-aaaaaaaaaaaaaaaaaaaaaaaa\";\nfn one() { one() }\n")]);
         p.index();
         let key = &p.store.code_symbols("p", "KEY").unwrap()[0];
-        assert!(key.signature.contains("[REDACTED]"), "{key:?}");
+        assert_eq!(key.signature, "const KEY: &str = \"[REDACTED]\"");
+        p.write("b.rs", "pub const DB_PASSWORD: &str = \"correcthorse\";\n");
+        p.index();
+        assert_eq!(p.store.code_symbols("p", "DB_PASSWORD").unwrap()[0].signature, "pub const DB_PASSWORD: &str = \"[REDACTED]\"");
+        std::fs::remove_file(p.dir.path().join("b.rs")).unwrap();
+        p.index();
         assert!(p.store.code_symbols("q", "one").unwrap().is_empty());
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(p.store.index_workspace("q", empty.path()).unwrap(), IndexReport::default());

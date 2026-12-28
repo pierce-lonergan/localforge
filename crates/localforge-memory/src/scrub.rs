@@ -29,7 +29,9 @@ static KEYED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"(?i)(\bauthorization\s*:\s*(?:bearer|basic|token)\s+)[A-Za-z0-9_\-+/=.]{8,}",
         r"(\b[a-z][a-z0-9+.\-]*://[^\s/:@]+:)[^\s/@]+@",
-        r#"(?i)(\b[a-z0-9_\-]*(?:api[_-]?key|secret|token|passwd|password)["']?\s*[:=]\s*["'])[^"'\s]{8,}"#,
+        // There can be a type before the value, as in `KEY: &str = "..."`. It has no digits, so
+        // that it cannot be the value.
+        r#"(?i)(\b[a-z0-9_\-]*(?:api[_-]?key|secret|token|passwd|password)["']?\??\s*(?:[:=]|:[^=,;(){}!"\n0-9]{1,60}=)\s*["'])[^"'\s]{8,}"#,
         // Any value under a name that ends in PASSWORD or SECRET, as in a .env file.
         r#"(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET)=)[^\s\\"'$({<]{6,}"#,
         // The word has to end a part of the name: API_KEY_PROD, but not KEYBOARD or TOKENIZER.
@@ -44,7 +46,7 @@ static KEYED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// quotes around the value may be escaped. `is_secret_value` decides on the value.
 static NAMED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)((?:\b|--)[a-z0-9_\-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|encryption[_-]?key|secret|token|passwd|password|pwd)[\\"']*\s*[:=]\s*[\\"']*)([^\s"'\\;,]{8,})"#,
+        r#"(?i)((?:\b|--)[a-z0-9_\-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|encryption[_-]?key|secret|token|passwd|password|pwd)[\\"']*\??\s*(?::[^=,;(){}!"\\\n0-9]{1,60}=|[:=])\s*[\\"']*)([^\s"'\\;,]{8,})"#,
     )
     .expect("static pattern")
 });
@@ -201,6 +203,12 @@ mod tests {
             "Authorization: token correcthorse99",
             "X-Api-Key: correcthorse99",
             "tool --password=correcthorse99",
+            "pub const DB_PASSWORD: &str = \"correcthorse99\";",
+            "let token: Option<&'static str> = \"correcthorse99\".into();",
+            "class A { apiKey?: string = 'correcthorse99' }",
+            "def connect(host, password: str = \"correcthorse99\"):",
+            r#"{"arguments":"{\"replace\":\"const API_KEY: SecretString = \\\"correcthorse99\\\"\"}"}"#,
+            "password: correcthorse99 name = 'localhost'",
         ] {
             let (out, hits) = scrub(text);
             assert!(hits == 1 && !out.contains("correcthorse99"), "{out}");
@@ -217,6 +225,9 @@ mod tests {
             "PRIMARY_KEY=customer_id",
             "const API_KEY = process.env.API_KEY2;",
             "password = os.environ[\"DB_PASSWORD1\"]",
+            "fn check(token: &str, name: &str) -> bool { token == \"placeholder\" }",
+            "if token: kind != \"placeholder\"",
+            "password: String,\nname = \"placeholder\"",
             "AbstractSingletonProxyFactoryBean2Test3Impl4Cases",
         ] {
             assert_eq!(scrub(text), (text.to_owned(), 0));
