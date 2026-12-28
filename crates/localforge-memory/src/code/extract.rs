@@ -375,8 +375,8 @@ impl<'s> Walk<'s> {
 
     /// Fill in imports, which can come after the code that uses them.
     fn finish(mut self) -> Parsed {
-        let top: HashSet<&str> =
-            self.out.symbols.iter().filter(|s| s.name == s.qualified).map(|s| s.name.as_str()).collect();
+        // Not every scope is a symbol, so take the outermost part of each name.
+        let top: HashSet<&str> = self.out.symbols.iter().filter_map(|s| s.qualified.split('.').next()).collect();
         let defined: HashSet<&str> = self.out.symbols.iter().map(|s| s.name.as_str()).collect();
         let mut calls = std::mem::take(&mut self.out.calls);
         let mut more = Vec::new();
@@ -780,7 +780,20 @@ impl<'s> Walk<'s> {
             "interface_declaration" => self.define_plain(n, depth, "interface", Place::Type),
             "enum_declaration" => self.define_plain(n, depth, "enum", Place::Type),
             "type_alias_declaration" => self.define_plain(n, depth, "type", Place::Type),
-            "internal_module" | "module" => self.define_plain(n, depth, "module", Place::Module),
+            "internal_module" | "module" => {
+                let Some(name) = n.child_by_field_name("name") else { return true };
+                let mut name = self.text(name);
+                // `namespace A.B {}` is short for one inside the other.
+                while let Some((outer, rest)) = name.split_once('.').filter(|_| !name.starts_with(['"', '\''])) {
+                    self.open_named(depth, Place::Module, outer.trim().to_owned());
+                    name = rest.trim();
+                }
+                self.define(n, depth, unquote(name), "module", Place::Module, n.child_by_field_name("body"));
+            }
+            "pair" if self.top().place == Place::Type && n.child_by_field_name("value").is_some_and(|v| v.kind() == "object") => {
+                let key = n.child_by_field_name("key").map_or("", |k| unquote(self.text(k)));
+                self.open_named(depth, Place::Type, key.to_owned());
+            }
             "method_definition" | "method_signature" | "abstract_method_signature" => {
                 self.define_plain(n, depth, "method", Place::Code);
             }

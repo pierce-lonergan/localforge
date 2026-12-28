@@ -1066,6 +1066,20 @@ mod tests {
     }
 
     #[test]
+    fn dotted_namespaces_and_nested_objects_keep_their_path() {
+        let mut p = Project::new(&[(
+            "a.ts",
+            "namespace A.B { export function inner() {} }\nconst routes = { users: { list() { this.one(); }, one() {} }, posts: { list() {} } };\n\
+             A.B.inner();\nroutes.users.list();\n",
+        )]);
+        p.index();
+        assert_eq!(p.callers("A.B.inner"), ["a.ts:3 - 0.9 a.ts:A.B.inner"]);
+        assert_eq!(p.callers("users.list"), ["a.ts:4 - 0.9 a.ts:routes.users.list"]);
+        assert_eq!(p.callers("one"), ["a.ts:2 routes.users.list 0.9 a.ts:routes.users.one"]);
+        assert!(p.callers("posts.list").is_empty());
+    }
+
+    #[test]
     fn updates_follow_content_and_relink_unchanged_callers() {
         let mut p = Project::new(&[
             ("a.py", "from b import go\n\ndef main():\n    go()\n"),
