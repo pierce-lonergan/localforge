@@ -163,6 +163,7 @@ fn parse_reply(v: &Value) -> Result<Reply> {
     let choice = v.pointer("/choices/0").context("the reply has no choices")?;
     let msg = &choice["message"];
     let raw_calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
+    ensure!(raw_calls.into_iter().flatten().all(Value::is_object), "the reply has a tool call that is not an object");
     let calls = raw_calls
         .into_iter()
         .flatten()
@@ -230,6 +231,7 @@ mod tests {
         assert!(r.calls[1].args.is_err() && r.calls[1].id == "call_1");
         assert_eq!((r.stats.prompt_tokens, r.stats.cached_tokens), (100, 90));
         assert!(parse_reply(&json!({"error": "x"})).is_err());
+        assert!(parse_reply(&json!({"choices": [{"message": {"tool_calls": ["oops"]}}]})).is_err());
     }
 
     #[test]
