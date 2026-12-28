@@ -191,7 +191,7 @@ pub struct Gpu {
 
 /// The NVIDIA GPU with the most free memory, if there is one.
 pub fn gpu() -> Option<Gpu> {
-    let out = Command::new("nvidia-smi")
+    let out = Command::new(crate::server::on_path("nvidia-smi")?)
         .args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"])
         .output()
         .ok()
@@ -255,6 +255,37 @@ mod tests {
         let g = parse_gpus("NVIDIA GeForce RTX 5070, 12227, 10340\nN/A\n");
         assert_eq!(g.len(), 1);
         assert_eq!((g[0].name.as_str(), g[0].free), ("NVIDIA GeForce RTX 5070", 10340 * MIB));
+    }
+
+    #[test]
+    #[ignore = "started by the_current_folder_is_not_searched_for_nvidia_smi"]
+    fn print_gpu() {
+        println!("GPU={:?}", gpu().map(|g| g.name));
+    }
+
+    /// On Windows this needs a machine with nvidia-smi to fail, because a script cannot
+    /// stand in for it there.
+    #[test]
+    fn the_current_folder_is_not_searched_for_nvidia_smi() {
+        let (repo, empty) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let planted = repo.path().join("nvidia-smi");
+            std::fs::write(&planted, "#!/bin/sh\necho 'Planted, 9000, 8000'\n").unwrap();
+            std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for entry in ["", "."] {
+            let path = std::env::join_paths([empty.path().as_os_str(), std::ffi::OsStr::new(entry)]).unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "plan::tests::print_gpu", "--ignored", "--nocapture"])
+                .current_dir(repo.path())
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains("GPU=None"), "PATH entry {entry:?}: {text}");
+        }
     }
 
     /// llama.cpp counts the output head as the last layer, so `-ngl N` means the head plus

@@ -118,22 +118,26 @@ impl Drop for Server {
     }
 }
 
+/// A program on PATH. An empty or relative entry means the current folder, which may be an
+/// untrusted project, so those are skipped.
+pub fn on_path(name: &str) -> Option<PathBuf> {
+    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(&exe))
+        .find(|p| p.is_file())
+}
+
 /// Look for llama-server: explicit path, then PATH, then the copy inside Ollama.
 pub fn find_binary(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         // A bare name would be searched for on PATH instead of using the file that was checked.
         return std::path::absolute(p).ok().filter(|p| p.is_file());
     }
-    let exe = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
-    let on_path = std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        // An empty or relative entry means the current folder, which may be an untrusted project.
-        .filter(|d| d.is_absolute())
-        .map(|d| d.join(&exe));
-    let ollama = std::env::var_os("LOCALAPPDATA")
-        .map(|d| Path::new(&d).join("Programs/Ollama/lib/ollama").join(&exe));
-    on_path.chain(ollama).find(|p| p.is_file())
+    on_path("llama-server").or_else(|| {
+        let ollama = Path::new(&std::env::var_os("LOCALAPPDATA")?).join("Programs/Ollama/lib/ollama");
+        Some(ollama.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX))).filter(|p| p.is_file())
+    })
 }
 
 /// Ollama keeps its CUDA backends in subfolders that llama-server does not search.
