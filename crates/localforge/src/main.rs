@@ -48,7 +48,7 @@ enum Cmd {
         model: ModelArgs,
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
-        /// Run shell commands without asking. There is no sandbox yet
+        /// Approve every command and every edit without asking. There is no sandbox yet
         #[arg(long)]
         yes: bool,
         #[arg(long, default_value_t = 40)]

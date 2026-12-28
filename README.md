@@ -8,7 +8,7 @@ Local models are slow at reading long prompts, and they get worse as prompts gro
 
 ## What it does
 
-- **Reads, searches and edits code, and runs commands.** File access stays inside the project folder. Each command needs your approval.
+- **Reads, searches and edits code, and runs commands.** File access stays inside the project folder. Each command needs your approval, and so do edits to files that other programs run by themselves.
 - **Reuses the prompt cache.** Text already sent does not change, except in occasional batched clean-ups.
 - **Can undo a clean-up.** Folded output is kept in a ledger, and the model can ask for it back.
 - **Remembers across sessions.** Notes are tied to the files they describe and are skipped once those files change.

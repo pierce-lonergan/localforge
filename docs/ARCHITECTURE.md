@@ -11,7 +11,7 @@ These pull in opposite directions, because removing old text changes the prompt.
 
 | Tier | What it holds | Where | Status |
 | :--- | :--- | :--- | :--- |
-| 0 | Fixed prompt prefix: instructions, tools, `AGENTS.md`, memory index | `prefix.rs` | Built |
+| 0 | Fixed prompt prefix: instructions, tools, `AGENTS.md` | `prefix.rs` | Built |
 | 1 | Working context, append-only between sweeps | `context.rs` | Built |
 | 2 | Saved notes with keyword and vector search | `store.rs`, `recall.rs`, `geometry.rs` | Built |
 | 2 | Code index: definitions, callers, callees | `code.rs` | Built |
@@ -21,26 +21,32 @@ These pull in opposite directions, because removing old text changes the prompt.
 
 ### Tier 0: fixed prefix
 
-The prefix is built once per session. Tools are ordered by a fixed id, JSON keys are sorted, and line endings are normalized, so the same input always gives the same bytes. If the text contains something like a clock time or a UUID, the agent prints a warning.
+The prefix is built once per session. Tools are ordered by a fixed id, JSON keys are sorted, and line endings are normalized, so the same input always gives the same bytes. If the text contains something like a clock time or a UUID, the agent prints a warning. An `AGENTS.md` over 64 KB, or one that links outside the project, is not used, and the agent says so.
 
 ### Tier 1: working context
 
 Messages are only ever added at the end. Notes found in memory go into the user's message, not the system prompt.
 
-Old tool output is counted as dead once it is six steps old. Each step, the dead tokens add to a running cost. When that cost reaches the price of re-reading the text that would follow a sweep, all dead output is folded in one batch. A sweep also happens when the prompt passes 75% of the window or 32K tokens, whichever is smaller. Short errors are kept until nothing else is left to fold.
+Old tool output is counted as dead once it is six steps old. Each step, the dead tokens add to a running cost. When that cost reaches the price of re-reading the text that would follow a sweep, and at least 6,000 tokens are dead, all dead output is folded in one batch. A sweep also happens when the prompt passes 75% of the window or 32K tokens, whichever is smaller, and at least 4,000 tokens are dead (less in a small window). These limits are starting values, not calibrated ones, and the method is a heuristic with no proven bound.
 
-A folded message becomes one line with its turn number. The model can call `restore_turn` to get the text back from the ledger. If it does so twice for the same source, that source is no longer folded.
+If the prompt still does not fit, everything before the latest step is folded. Short errors, and output the model keeps asking for, go last.
+
+The output of all tool calls in one step shares a quarter of the window.
+
+A folded message becomes one line with its turn number. The model can call `restore_turn` to get the exact text back. If it does so twice for the same source, that source stays until nothing else is left to fold.
 
 ### Tier 2: notes
 
-Each note has a scope, a kind (fact, process, rule or trap), a trust level and optional anchors. An anchor is the hash of a file the note depends on. If the file changes, the note is reported as stale and is not used.
+Each note has a scope, a kind (fact, process, rule or trap), a trust level and optional anchors. An anchor is the hash of a file the note depends on. If the file changes, the note is reported as stale and is not used. A note without anchors never goes stale.
+
+The database is not inside the project, because a cloned repository could then bring its own "user" notes. It is in your user data folder: `%LOCALAPPDATA%\localforge` on Windows, `~/.local/share/localforge` elsewhere, with one folder per project path.
 
 Recall works in four steps:
 
 1. Search by keyword (SQLite FTS5) and by vector, and merge the two rankings.
 2. Set aside stale notes.
-3. Skip notes that the context already covers. A note is covered when its vector lies close to the cone spanned by the vectors in context **and** it contains no new number, path or identifier.
-4. Fill a small token budget, balancing relevance against variety.
+3. Skip notes that the context already covers. A note is covered only when a visible note has the same words in the same order and is at least as trusted. Case, punctuation and articles do not count.
+4. Take the best match, then fill what is left of a small token budget, balancing relevance against variety.
 
 Replaced notes keep an end date and a link to their replacement. Nothing is deleted.
 
@@ -54,7 +60,7 @@ The project started from a longer design study. The code departs from it where t
 
 | Design study | Here | Why |
 | :--- | :--- | :--- |
-| Cone distance alone decides if a note is redundant | A note with a new literal is always kept | Vectors barely separate "port 8080" from "port 9090" |
+| Cone distance decides if a note is redundant | The words have to match as well | Vectors barely separate "port 8080" from "port 9090", or "do" from "do not" |
 | Greedy packing is within `1 - 1/e` of optimal | Bound stated as `(1 - 1/e) / 2`, and the best single note is checked too | The stronger bound does not hold for greedy choice under a token budget |
 | `sqlite-vec` for vector search | Plain scan in Rust | `sqlite-vec` also scans every row, and this avoids unsafe extension loading |
 | Threshold of 0.32 described as calibrated | Same default, marked as uncalibrated | It was tuned on synthetic vectors, not on an embedding model |
@@ -62,10 +68,11 @@ The project started from a longer design study. The code departs from it where t
 
 ## Security limits
 
-- File tools are confined to the workspace, and `.git` and `.localforge` are write-protected.
-- Shell commands are **not sandboxed**. Each one needs approval unless you pass `--yes`.
-- Secrets are removed before text is stored, by pattern matching. That will miss some.
-- The model server listens on this machine only, with a random key for each launch.
+- File tools are confined to the workspace, and `.git` folders are write-protected at any depth.
+- Files that other programs act on by themselves, such as `AGENTS.md`, `build.rs`, `.vscode` and `.github`, need your approval before each edit.
+- Shell commands are **not sandboxed**. Each one needs approval unless you pass `--yes`, which approves every command and every edit. An approved command can do anything you can.
+- Secrets are removed before text is stored, by pattern matching. That will miss some. The model still sees them if it reads the file.
+- The model server listens on this machine only, with a random key for each launch. It stops when LocalForge stops, even if LocalForge is killed.
 
 ## Next
 
