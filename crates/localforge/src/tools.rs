@@ -39,11 +39,13 @@ pub enum Ask<'a> {
 pub type Approver = Box<dyn FnMut(Ask) -> bool>;
 
 /// Editors, git hooks, cargo and later LocalForge sessions act on these by themselves.
+const ACTIVE_DIRS: &[&str] = &[".vscode", ".idea", ".husky", ".githooks", ".cargo", ".github", ".devcontainer"];
+const ACTIVE_FILES: &[&str] = &["AGENTS.md", ".envrc", "build.rs"];
+
 fn acts_by_itself(rel: &str) -> bool {
-    const DIRS: &[&str] = &[".vscode", ".idea", ".husky", ".githooks", ".cargo", ".github", ".devcontainer"];
-    let rel = rel.to_lowercase();
+    let rel = rel.replace('\\', "/").to_lowercase();
     let name = rel.rsplit('/').next().unwrap_or_default();
-    matches!(name, "agents.md" | ".envrc" | "build.rs") || rel.split('/').any(|c| DIRS.contains(&c))
+    ACTIVE_FILES.iter().any(|f| f.eq_ignore_ascii_case(name)) || rel.split('/').any(|c| ACTIVE_DIRS.contains(&c))
 }
 
 /// Names Windows keeps for devices. Git and many programs cannot open such a file.
@@ -272,12 +274,15 @@ impl Tools {
         Ok(true)
     }
 
-    fn allow_edit(&mut self, full: &Path, text: &str) -> Result<()> {
+    /// `asked` is the path from the model, `full` is the file it leads to.
+    fn allow_edit(&mut self, asked: &str, full: &Path, text: &str) -> Result<()> {
         let path = self.relative(full);
-        ensure!(
-            !acts_by_itself(&path) || (self.approve)(Ask::Edit { path: &path, text }),
-            "the user declined this edit"
-        );
+        // The project may hold a link such as AGENTS.md -> CLAUDE.md. Then both names count.
+        let linked = |name: &&str| self.root.join(name).canonicalize().is_ok_and(|real| full.starts_with(real));
+        let active = acts_by_itself(asked.trim())
+            || acts_by_itself(&path)
+            || ACTIVE_DIRS.iter().chain(ACTIVE_FILES).any(linked);
+        ensure!(!active || (self.approve)(Ask::Edit { path: &path, text }), "the user declined this edit");
         Ok(())
     }
 
@@ -287,7 +292,7 @@ impl Tools {
         let full = self.resolve(path, true)?;
         if search.trim().is_empty() {
             ensure!(!full.exists(), "{path} already exists; put the text to replace in 'search'");
-            self.allow_edit(&full, replace)?;
+            self.allow_edit(path, &full, replace)?;
             if let Some(dir) = full.parent() {
                 std::fs::create_dir_all(dir)?;
             }
@@ -300,7 +305,7 @@ impl Tools {
         let old = unix(&old);
         let new = apply_edit(&old, &unix(search), &unix(replace))?;
         let shown = changed_lines(&old, &new);
-        self.allow_edit(&full, &shown)?;
+        self.allow_edit(path, &full, &shown)?;
         std::fs::write(&full, if crlf { new.replace('\n', "\r\n") } else { new })?;
         Ok(clip(&format!("edited {path}. Check that this part now reads as intended:\n{shown}"), MAX_OUTPUT))
     }

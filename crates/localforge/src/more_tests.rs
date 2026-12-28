@@ -38,6 +38,29 @@ fn links_out_of_the_workspace_are_refused() {
     assert!(t.run("edit_file", &json!({"path": "link/new.txt", "search": "", "replace": "x"})).unwrap().is_err());
 }
 
+#[test]
+fn a_link_does_not_skip_the_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("web")).unwrap();
+    for (folder, link, to) in [("", ".vscode", "editor"), ("", ".cargo", "conf"), ("web", ".husky", "hooks")] {
+        let (link, to) = (dir.path().join(folder).join(link), dir.path().join(to));
+        std::fs::create_dir(&to).unwrap();
+        let mut make = if cfg!(windows) { Command::new("cmd") } else { Command::new("ln") };
+        if cfg!(windows) {
+            make.args(["/C", "mklink", "/J"]).arg(&link).arg(&to);
+        } else {
+            make.arg("-s").arg(&to).arg(&link);
+        }
+        assert!(make.output().unwrap().status.success() && link.exists());
+    }
+    let mut t = Tools::new(dir.path(), Box::new(|_| false)).unwrap();
+    let mut create = |path: &str| t.run("edit_file", &json!({"path": path, "search": "", "replace": "x"})).unwrap();
+    for path in [".vscode/tasks.json", "editor/launch.json", ".cargo/config.toml", "conf/new/config.toml", "web/.husky/pre-commit"] {
+        assert!(create(path).is_err(), "wrote {path} without approval");
+    }
+    assert!(create("config/a.toml").is_ok() && create("editors.txt").is_ok());
+}
+
 /// Runs itself again with a secret set, because changing this process's environment is unsafe.
 #[test]
 fn commands_do_not_see_secrets() {
