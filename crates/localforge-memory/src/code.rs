@@ -1033,6 +1033,22 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_not_local_before_it_is_bound() {
+        let mut p = Project::new(&[
+            (
+                "a.rs",
+                "fn port() -> Option<u8> { None }\nfn a() { if let Some(port) = port() { port(); } }\nfn b() { while let Some(port) = port() {} }\n\
+                 fn items() -> Vec<u8> { vec![] }\nfn c() { for items in items() { items(); } }\n",
+            ),
+            ("b.ts", "function url() {}\nfunction go(load: (url: string) => void, make: new (url: string) => any) { load(url()); }\n"),
+        ]);
+        p.index();
+        assert_eq!(p.callers("port"), ["a.rs:2 a 0.9 a.rs:port", "a.rs:3 b 0.9 a.rs:port"]);
+        assert_eq!(p.callers("items"), ["a.rs:5 c 0.9 a.rs:items"]);
+        assert_eq!(p.callers("url"), ["b.ts:2 go 0.9 b.ts:url"]);
+    }
+
+    #[test]
     fn updates_follow_content_and_relink_unchanged_callers() {
         let mut p = Project::new(&[
             ("a.py", "from b import go\n\ndef main():\n    go()\n"),

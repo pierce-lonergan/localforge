@@ -119,6 +119,7 @@ pub(super) fn extract(path: &str, lang: Lang, src: &str) -> Parsed {
         locals: HashMap::new(),
         imports: HashMap::new(),
         constants: HashSet::new(),
+        loops: HashMap::new(),
         defaults: HashSet::new(),
         out: Parsed { partial: tree.root_node().has_error(), ..Parsed::default() },
     };
@@ -179,6 +180,8 @@ struct Walk<'s> {
     /// Local name to the scopes that import it and the full paths it comes from.
     imports: HashMap<String, Vec<(usize, Vec<String>)>>,
     constants: HashSet<String>,
+    /// Names of a Rust `for` loop, by the id of its body. They do not exist before that.
+    loops: HashMap<usize, Vec<String>>,
     /// Names that a JavaScript file exports as its default.
     defaults: HashSet<String>,
     out: Parsed,
@@ -306,12 +309,15 @@ impl<'s> Walk<'s> {
     /// Remember the local names that a parameter list or pattern introduces.
     fn bind(&mut self, n: Node, field: &str) {
         let pattern = if field.is_empty() { Some(n) } else { n.child_by_field_name(field) };
-        if self.top().place != Place::Code {
-            return;
+        if self.top().place == Place::Code {
+            self.add_locals(pattern.map(|p| bound_names(self.src, p)).unwrap_or_default());
         }
-        for name in pattern.map(|p| bound_names(self.src, p)).unwrap_or_default() {
+    }
+
+    fn add_locals(&mut self, names: Vec<String>) {
+        for name in names {
             *self.locals.entry(name.clone()).or_default() += 1;
-            self.frames.last_mut().expect("checked above").locals.push(name);
+            self.frames.last_mut().expect("the file itself is always open").locals.push(name);
         }
     }
 
@@ -432,8 +438,17 @@ impl<'s> Walk<'s> {
                 let name = n.child_by_field_name("type").map_or("impl", |t| self.type_name(t));
                 self.open_named(depth, Place::Type, name.to_owned());
             }
-            "block" | "closure_expression" | "match_arm" | "for_expression" | "if_expression"
-            | "while_expression" => self.open(depth, Place::Code),
+            "closure_expression" | "match_arm" | "if_expression" | "while_expression" => self.open(depth, Place::Code),
+            "for_expression" => {
+                if let (Some(p), Some(body)) = (n.child_by_field_name("pattern"), n.child_by_field_name("body")) {
+                    self.loops.insert(body.id(), bound_names(self.src, p));
+                }
+            }
+            "block" => {
+                self.open(depth, Place::Code);
+                let names = self.loops.remove(&n.id()).unwrap_or_default();
+                self.add_locals(names);
+            }
             "call_expression" => self.rust_call(n),
             "macro_invocation" => {
                 if let Some(m) = n.child_by_field_name("macro") {
@@ -764,6 +779,10 @@ impl<'s> Walk<'s> {
             }
             "arrow_function" | "function_expression" | "generator_function" | "for_statement"
             | "for_in_statement" | "catch_clause" => self.open(depth, Place::Code),
+            // Names in a type, as in `(url: string) => void`, are not variables.
+            "function_type" | "constructor_type" | "call_signature" | "construct_signature" => {
+                self.open(depth, Place::Code);
+            }
             // The braces of a namespace are not a new scope.
             "statement_block" if self.top().place != Place::Module || self.top().depth.wrapping_add(1) != depth => {
                 self.open(depth, Place::Code);
@@ -945,8 +964,8 @@ fn through(lang: Lang, mut import: Vec<String>, call: &[String]) -> Vec<String> 
 /// Which part of a node holds new local names, and whether they start after the node.
 fn binding(lang: Lang, kind: &str) -> Option<(&'static str, bool)> {
     Some(match (lang, kind) {
-        (Lang::Rust, "let_declaration") => ("pattern", true),
-        (Lang::Rust, "parameter" | "let_condition" | "for_expression" | "match_arm") => ("pattern", false),
+        (Lang::Rust, "let_declaration" | "let_condition") => ("pattern", true),
+        (Lang::Rust, "parameter" | "match_arm") => ("pattern", false),
         (Lang::Rust, "closure_parameters") => ("", false),
         (Lang::Python, "assignment") => ("left", true),
         (Lang::Python, "parameters" | "lambda_parameters" | "as_pattern_target") => ("", false),
