@@ -59,6 +59,13 @@ pub(super) struct Site {
     pub scope: Vec<String>,
 }
 
+impl Site {
+    /// What comes before the name, where the language allows that to be a value.
+    pub(super) fn object(&self) -> Option<&String> {
+        self.path.iter().rev().nth(1).filter(|_| self.form == Form::Path && self.lang != Lang::Rust)
+    }
+}
+
 /// Files that stand for their folder, so their name is not part of a path in code.
 pub(super) fn is_index(file: &str) -> bool {
     matches!(file, "main" | "lib" | "mod" | "index" | "__init__")
@@ -102,7 +109,7 @@ pub(super) fn names(path: &[String], target: &[String]) -> bool {
 pub(super) fn resolve(site: &Site, named: &[Target]) -> (Vec<i64>, f64) {
     let known = || named.iter().filter(|t| t.lang == site.lang);
     let reachable = |t: &&Target| !t.local || t.file == site.file;
-    let methods = || link(known().filter(|t| t.kind == "method").collect(), NAME_ONLY);
+    let methods = || methods(site, named);
     let by_path = || {
         let fits = |t: &&Target| !matches!(t.kind.as_str(), "macro" | "module") && names(&site.path, &t.path);
         let all: Vec<&Target> = known().filter(reachable).filter(fits).collect();
@@ -137,6 +144,11 @@ pub(super) fn resolve(site: &Site, named: &[Target]) -> (Vec<i64>, f64) {
             }
         }
     }
+}
+
+/// Every method with the called name.
+pub(super) fn methods(site: &Site, named: &[Target]) -> (Vec<i64>, f64) {
+    link(named.iter().filter(|t| t.lang == site.lang && t.kind == "method").collect(), NAME_ONLY)
 }
 
 fn nearest(site: &Site, all: Vec<&Target>) -> (Vec<i64>, f64) {

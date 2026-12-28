@@ -66,10 +66,13 @@ CREATE TABLE code_calls (
   form   INTEGER NOT NULL,
   name   TEXT NOT NULL,
   path   TEXT NOT NULL,
+  -- `session` in `session.commit()`, for languages where that can be a value.
+  object TEXT,
   line   INTEGER NOT NULL,
   linked INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX code_calls_name ON code_calls(name) WHERE linked = 1;
+CREATE INDEX code_calls_object ON code_calls(object) WHERE linked = 1;
 CREATE INDEX code_calls_file ON code_calls(file);
 CREATE INDEX code_calls_caller ON code_calls(caller);
 CREATE INDEX code_calls_todo ON code_calls(file) WHERE linked = 0;
@@ -382,6 +385,7 @@ impl Store {
             params![project, path, hash, parsed.partial],
         )?;
         let file = tx.last_insert_rowid();
+        let rust = Lang::of(path) == Some(Lang::Rust);
         let mut rows = HashMap::new();
         for s in &parsed.symbols {
             tx.prepare_cached(
@@ -393,10 +397,11 @@ impl Store {
         }
         for c in &parsed.calls {
             let caller = c.caller.and_then(|id| rows.get(&id));
+            let object = c.path.iter().rev().nth(1).filter(|_| c.form == Form::Path && !rust);
             tx.prepare_cached(
-                "INSERT INTO code_calls (file, caller, form, name, path, line) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO code_calls (file, caller, form, name, path, object, line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?
-            .execute(params![file, caller, c.form as i64, c.path.last(), c.path.join("/"), c.line as i64])?;
+            .execute(params![file, caller, c.form as i64, c.path.last(), c.path.join("/"), object, c.line as i64])?;
         }
         let names: HashSet<&str> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
         for name in names {
@@ -428,8 +433,11 @@ impl Store {
             (named.version, named.targets) = (version, HashMap::new());
         }
         for (id, caller, name, site) in &todo {
-            if !named.targets.contains_key(name) {
-                named.targets.insert(name.clone(), targets(&tx, project, name)?);
+            let object = site.as_ref().and_then(Site::object);
+            for name in [Some(name), object].into_iter().flatten() {
+                if !named.targets.contains_key(name) {
+                    named.targets.insert(name.clone(), targets(&tx, project, name)?);
+                }
             }
             let (found, confidence) = site.as_ref().map_or((vec![], 0.0), |s| named.resolve(s, name));
             tx.prepare_cached("DELETE FROM code_edges WHERE call = ?1")?.execute([id])?;
@@ -481,15 +489,28 @@ impl Named {
                 return found;
             }
         }
-        resolve::resolve(site, targets)
+        let found = resolve::resolve(site, targets);
+        if let (true, Some(object)) = (found.0.is_empty(), site.object()) {
+            // `session.commit()` on a value from this project. Its type is not known.
+            let path = &site.path[..site.path.len() - 1];
+            let is_value = |t: &Target| t.kind == "const" && t.lang == site.lang && resolve::names(path, &t.path);
+            if self.targets[object].iter().any(is_value) {
+                return resolve::methods(site, targets);
+            }
+        }
+        found
     }
 }
 
-/// Mark calls to `name` so that they are linked again.
+/// Mark calls to `name`, and calls on a value called `name`, so that they are linked again.
 fn relink(tx: &Transaction, project: &str, name: &str) -> Result<()> {
-    let sql = "UPDATE code_calls SET linked = 0 WHERE name = ?2 AND linked = 1 \
-               AND EXISTS (SELECT 1 FROM code_files f WHERE f.id = code_calls.file AND f.project = ?1)";
-    tx.prepare_cached(sql)?.execute([project, name])?;
+    for column in ["name", "object"] {
+        let sql = format!(
+            "UPDATE code_calls SET linked = 0 WHERE {column} = ?2 AND linked = 1 \
+             AND EXISTS (SELECT 1 FROM code_files f WHERE f.id = code_calls.file AND f.project = ?1)"
+        );
+        tx.prepare_cached(&sql)?.execute([project, name])?;
+    }
     Ok(())
 }
 
@@ -929,6 +950,30 @@ mod tests {
         assert_eq!(p.callers("slow.load"), ["cli.py:13 - 0.8 slow.py:load"]);
         assert_eq!(p.callers("work::read"), ["src/work.rs:2 run 0.9 src/work.rs:read"]);
         assert_eq!(p.callers("fake::read"), ["src/work.rs:5 tests::t 0.8 src/fake.rs:read"]);
+    }
+
+    #[test]
+    fn methods_of_a_shared_object_are_linked_by_name() {
+        let mut p = Project::new(&[
+            ("server.py", "class Session:\n    def commit(self):\n        pass\n\n    def dumps(self):\n        pass\n\nsession = Session()\n"),
+            ("main.py", "import json\nfrom server import session\n\nlocal = session\nlocal.commit()\n\ndef go():\n    session.commit()\n    json.dumps({})\n"),
+            ("log.ts", "class Logger { info(s: string) {} }\nexport const logger = new Logger();\n"),
+            ("use.ts", "import { logger } from './log';\nlogger.info('x');\nMath.info();\n"),
+        ]);
+        p.index();
+        let commit = |line: &str| format!("main.py:{line} 0.5 server.py:Session.commit");
+        assert_eq!(p.callers("commit"), [commit("5 -"), commit("8 go")]);
+        assert!(p.callers("dumps").is_empty(), "json is not from this project");
+        assert_eq!(p.callers("info"), ["use.ts:2 - 0.5 log.ts:Logger.info"]);
+        // The object can come and go without a change to the method or the call.
+        let text = "class Logger { info(s: string) {} }\n";
+        p.write("log.ts", "export const other = 1;\n");
+        p.write("types.ts", text);
+        p.index();
+        assert!(p.callers("info").is_empty());
+        p.write("log.ts", "export const logger = make();\n");
+        p.index();
+        assert_eq!(p.callers("info"), ["use.ts:2 - 0.5 types.ts:Logger.info"]);
     }
 
     #[test]
