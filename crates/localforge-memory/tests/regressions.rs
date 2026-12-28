@@ -27,6 +27,23 @@ fn an_emergency_sweep_gives_up_errors_and_exempt_output_last() {
 }
 
 #[test]
+fn only_the_newest_output_of_a_restored_source_is_kept() {
+    let mut ctx = WorkingContext::new(0, SweepPolicy::for_window(65_536));
+    step(&mut ctx, 2, "cargo test", &body(1), false);
+    step(&mut ctx, 4, "a.rs", &body(2), false);
+    ctx.note_restore(2);
+    ctx.note_restore(2);
+    step(&mut ctx, 6, "cargo test", &body(3), false);
+    step(&mut ctx, 8, "cargo test", &body(4), false);
+    step(&mut ctx, 10, "b.rs", &body(5), false);
+    assert_eq!(ctx.emergency_sweep().unwrap().folded, [2, 4, 6]);
+    // A pointer to that output is not a newer one.
+    step(&mut ctx, 12, "cargo test", &body(4), false);
+    step(&mut ctx, 14, "c.rs", &body(6), false);
+    assert_eq!(ctx.emergency_sweep().unwrap().folded, [10]);
+}
+
+#[test]
 fn a_repeated_read_stays_readable_after_an_emergency_sweep() {
     let mut ctx = WorkingContext::new(0, SweepPolicy::for_window(65_536));
     step(&mut ctx, 2, "a.rs", &body(0), false);

@@ -136,7 +136,8 @@ pub struct WorkingContext {
     force: bool,
 }
 
-/// After this many restores of one tool and target, it is folded only as a last resort.
+/// After this many restores of one tool and target, its newest output is folded only as a
+/// last resort.
 const RESTORE_LIMIT: u32 = 2;
 
 /// Errors up to this size stay in view until space runs out. Longer ones are mostly build
@@ -273,7 +274,15 @@ impl WorkingContext {
             && (self.force || !e.msg.is_error || e.tokens > LONG_ERROR)
             && e.tokens >= self.policy.min_fold_tokens
             && e.step + recent <= self.step
-            && (self.force || self.restores.get(&key(&e.msg)).is_none_or(|&n| n < RESTORE_LIMIT))
+            && (self.force || !self.is_kept(e))
+    }
+
+    /// The newest output of a source that was restored often enough. Older ones, such as
+    /// earlier runs of a test command, are out of date.
+    fn is_kept(&self, e: &Entry) -> bool {
+        let source = key(&e.msg);
+        self.restores.get(&source).is_some_and(|&n| n >= RESTORE_LIMIT)
+            && self.entries.iter().rfind(|x| !x.folded && key(&x.msg) == source).is_some_and(|x| x.msg.turn == e.msg.turn)
     }
 
     /// Live tokens after the first foldable entry: the text a sweep forces to be re-read.
