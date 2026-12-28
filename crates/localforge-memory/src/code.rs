@@ -14,6 +14,7 @@ use resolve::{Site, Target, Targets};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Defined in the file that calls it.
 pub const SAME_FILE: f64 = 0.9;
@@ -651,6 +652,27 @@ fn read_crate(folder: &str, manifest: &str) -> Option<(String, String)> {
     Some((resolve::same_dash(lib.or(package)?), format!("{folder}{src}")))
 }
 
+/// One line of a .gitignore that names a folder.
+#[derive(Clone)]
+struct Ignore {
+    /// A name that counts at any depth, or a path from the root if `anchored`.
+    folder: String,
+    anchored: bool,
+    ignored: bool,
+}
+
+/// Lines with wildcards are left out, so this can only index too much, not too little.
+fn read_ignores(base: &str, text: &str) -> Vec<Ignore> {
+    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.contains(['*', '?', '[', '\\']));
+    let read = |line: &str| {
+        let name = line.trim_start_matches('!').trim_end_matches('/');
+        let anchored = name.contains('/');
+        let folder = if anchored { format!("{base}{}", name.trim_start_matches('/')) } else { name.to_owned() };
+        Ignore { folder, anchored, ignored: !line.starts_with('!') }
+    };
+    lines.map(read).collect()
+}
+
 #[derive(Default)]
 struct Found {
     /// Source files as (path from the root, full path), sorted.
@@ -662,8 +684,19 @@ struct Found {
 /// Walk the project. Links are not followed.
 fn source_files(root: &Path) -> Result<Found> {
     let mut found = Found::default();
-    let mut folders = vec![(String::new(), root.to_path_buf())];
-    while let Some((base, folder)) = folders.pop() {
+    let mut folders = vec![(String::new(), root.to_path_buf(), Rc::new(vec![]))];
+    while let Some((base, folder, mut ignores)) = folders.pop() {
+        if !base.is_empty() && folder.join("pyvenv.cfg").is_file() {
+            continue; // A Python environment, whatever it is called.
+        }
+        if let Some(text) = read_source(&folder.join(".gitignore"), MAX_FILE) {
+            ignores = Rc::new([ignores.as_slice(), &read_ignores(&base, &text)].concat());
+        }
+        // The last line that fits decides, as in git.
+        let is_ignored = |path: &str, name: &str| {
+            let fits = |i: &&Ignore| i.folder == if i.anchored { path } else { name };
+            ignores.iter().rev().find(fits).is_some_and(|i| i.ignored)
+        };
         // Open it only now, or a project with many folders holds a handle for each of them.
         let entries = match std::fs::read_dir(&folder) {
             Err(e) if base.is_empty() => return Err(e.into()),
@@ -680,8 +713,8 @@ fn source_files(root: &Path) -> Result<Found> {
                 found.files.push((path, e.path()));
             } else if kind.is_file() && name == "Cargo.toml" {
                 found.crates.extend(read_source(&e.path(), MAX_FILE).and_then(|t| read_crate(&base, &t)));
-            } else if kind.is_dir() && !SKIP_DIRS.contains(&name.as_str()) && !is_build(&name) {
-                folders.push((format!("{path}/"), e.path()));
+            } else if kind.is_dir() && !SKIP_DIRS.contains(&name.as_str()) && !is_build(&name) && !is_ignored(&path, &name) {
+                folders.push((format!("{path}/"), e.path(), Rc::clone(&ignores)));
             }
         }
     }
@@ -1218,6 +1251,27 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(p.index().linked, 0);
         assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn ignored_folders_and_python_environments_are_left_out() {
+        let py = "def connect():\n    pass\n";
+        let mut p = Project::new(&[
+            (".gitignore", "# output\nbuild/\n/out\nlogs/*\ngen\n!gen/\nsrc/made/\n"),
+            ("src/.gitignore", "local\n!build\n"),
+            ("env3/pyvenv.cfg", "home = x\n"),
+        ]);
+        for hidden in ["build", "app/build", "out", "src/made", "src/local/deep", "env3/Lib/site-packages"] {
+            p.write(&format!("{hidden}/a.py"), py);
+        }
+        let seen = ["app/out/a.py", "app/src/made/a.py", "gen/a.py", "local/a.py", "logs/a.py", "src/build/a.py"];
+        seen.iter().for_each(|path| p.write(path, py));
+        p.index();
+        let found = p.store.code_symbols("p", "connect").unwrap();
+        assert_eq!(found.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), seen);
+        // It follows the file, so nothing has to be cleared by hand.
+        p.write(".gitignore", "app\n");
+        assert_eq!(p.index().removed, 2);
     }
 
     #[test]

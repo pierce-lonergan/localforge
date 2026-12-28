@@ -122,7 +122,7 @@ fn missing(store: &Store, project: &str, name: &str, skipped: &[String]) -> Resu
         let some = skipped[..skipped.len().min(5)].join(", ");
         hint += &format!(" Not read because they are too large, not UTF-8 or not readable: {} file(s), {some}{end}", skipped.len());
     }
-    Ok(format!("[no definition of {name} in the Rust, Python, JavaScript or TypeScript files.{hint}]"))
+    Ok(format!("[no definition of {name} in the Rust, Python, JavaScript or TypeScript files that git does not ignore.{hint}]"))
 }
 
 fn made_by(c: &CodeCall, s: &CodeSymbol) -> bool {
