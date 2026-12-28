@@ -18,7 +18,6 @@ pub struct Stats {
     pub cached_tokens: u64,
     pub prompt_ms: f64,
     pub output_tokens: u64,
-    pub output_ms: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +133,6 @@ fn parse_reply(v: &Value) -> Result<Reply> {
             cached_tokens: cached,
             prompt_ms: t["prompt_ms"].as_f64().unwrap_or(0.0),
             output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
-            output_ms: t["predicted_ms"].as_f64().unwrap_or(0.0),
         },
     })
 }

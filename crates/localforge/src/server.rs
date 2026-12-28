@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Big models on slow or external drives take minutes to load. A server that fails is
+/// noticed right away, so this only bounds one that hangs.
+const LOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
+
 pub struct Server {
     child: Child,
     pub client: Client,
@@ -47,13 +51,18 @@ impl Server {
         let child = cmd.spawn().with_context(|| format!("cannot start {}", bin.display()))?;
         let client = Client::new(&format!("http://127.0.0.1:{port}"), Some(key), false)?;
         let mut server = Self { child, client };
-        server.wait_ready(Duration::from_secs(240), log)?;
+        server.wait_ready(LOAD_LIMIT, log)?;
         Ok(server)
     }
 
     fn wait_ready(&mut self, limit: Duration, log: &Path) -> Result<()> {
         let start = Instant::now();
+        let mut next_note = Duration::from_secs(20);
         while start.elapsed() < limit {
+            if start.elapsed() > next_note {
+                eprintln!("  still loading the model ({} s)", start.elapsed().as_secs());
+                next_note += Duration::from_secs(30);
+            }
             if let Some(status) = self.child.try_wait()? {
                 let text = std::fs::read_to_string(log).unwrap_or_default();
                 let lines: Vec<&str> = text.lines().collect();

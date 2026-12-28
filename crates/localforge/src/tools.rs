@@ -220,9 +220,11 @@ impl Tools {
         let old = read_text(&full)?;
         let crlf = old.contains("\r\n");
         let unix = |s: &str| s.replace("\r\n", "\n");
-        let new = apply_edit(&unix(&old), &unix(search), &unix(replace))?;
+        let old = unix(&old);
+        let new = apply_edit(&old, &unix(search), &unix(replace))?;
+        let shown = changed_lines(&old, &new);
         std::fs::write(&full, if crlf { new.replace('\n', "\r\n") } else { new })?;
-        Ok(format!("edited {path}"))
+        Ok(clip(&format!("edited {path}. Check that this part now reads as intended:\n{shown}")))
     }
 
     fn run_command(&mut self, args: &Value) -> Result<String> {
@@ -332,6 +334,18 @@ fn clip(s: &str) -> String {
     format!("{head}\n[... {} characters left out ...]\n{tail}", n - MAX_OUTPUT)
 }
 
+/// The edited region of `new` with a few lines around it. Seeing the result lets a model
+/// notice leftovers, such as old code still sitting below its replacement.
+fn changed_lines(old: &str, new: &str) -> String {
+    const AROUND: usize = 6;
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let rest = a.len().min(b.len()) - same;
+    let tail = a.iter().rev().zip(b.iter().rev()).take(rest).take_while(|(x, y)| x == y).count();
+    let (from, to) = (same.saturating_sub(AROUND), (b.len() - tail + AROUND).min(b.len()));
+    format!("[lines {}-{to} of {}]\n{}", from + 1, b.len(), b[from..to].join("\n"))
+}
+
 /// Replace `search` with `replace`. If there is no exact match, compare lines without
 /// their indentation, since small models often get that wrong. Never guesses between
 /// several matches.
@@ -435,6 +449,17 @@ mod tests {
         assert!(apply_edit("  x\n x\n", "x ", "y").is_err());
         let err = apply_edit(src, "if x {\nnope", "z").unwrap_err().to_string();
         assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn an_edit_shows_leftover_code_around_it() {
+        let (mut t, d) = tools(true);
+        std::fs::write(d.path().join("p.py"), "def f(a):\n    return a - 1\n").unwrap();
+        let edit = json!({"path": "p.py", "search": "def f(a):", "replace": "def f(a):\n    return a - 2"});
+        let out = call(&mut t, "edit_file", edit).unwrap();
+        assert!(out.contains("lines 1-3 of 3") && out.contains("return a - 2\n    return a - 1"), "{out}");
+        assert_eq!(changed_lines("a\nb\nc", "a\nc"), "[lines 1-2 of 2]\na\nc");
+        assert_eq!(changed_lines("a", ""), "[lines 1-0 of 0]\n");
     }
 
     #[test]

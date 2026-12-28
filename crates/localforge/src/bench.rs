@@ -31,6 +31,9 @@ const CASES: &[(&str, Strategy, bool)] = &[
 
 pub fn run(client: &Client, model: &str, n_ctx: usize, steps: usize, mut progress: impl FnMut(&Row)) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
+    // The first request pays for GPU start-up, so make one that is not counted.
+    let warm_up = json!({"role": "user", "content": "Warm-up text for the server. ".repeat(400)});
+    client.chat(model, &[warm_up], &Value::Null, 1, 0.0)?;
     for (i, &(name, strategy, volatile)) in CASES.iter().enumerate() {
         let policy = SweepPolicy { strategy, ..SweepPolicy::for_window(n_ctx) };
         // A different first line per case, so no case can reuse another's cache.
