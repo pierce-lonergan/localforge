@@ -60,6 +60,13 @@ pub struct Reply {
     pub stats: Stats,
 }
 
+/// How long to wait for a reply, which arrives in one piece. A big model on the CPU can take
+/// many minutes to read the prompt and most of a second per token. A server that crashes
+/// closes the connection, so this only bounds one that hangs.
+fn reply_limit(max_tokens: u32) -> Duration {
+    Duration::from_secs(30 * 60 + u64::from(max_tokens))
+}
+
 impl Client {
     pub fn new(base: &str, key: Option<String>, allow_remote: bool) -> Result<Self> {
         let base = base.trim_end_matches('/').trim_end_matches("/v1").to_owned();
@@ -133,7 +140,12 @@ impl Client {
         if tools.as_array().is_some_and(|t| !t.is_empty()) {
             body["tools"] = tools.clone();
         }
-        let mut req = self.http.post(format!("{}/v1/chat/completions", self.base));
+        let mut req = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.base))
+            .config()
+            .timeout_global(Some(reply_limit(max_tokens)))
+            .build();
         if let Some(k) = &self.key {
             req = req.header("Authorization", format!("Bearer {k}"));
         }
@@ -218,6 +230,23 @@ mod tests {
         assert!(r.calls[1].args.is_err() && r.calls[1].id == "call_1");
         assert_eq!((r.stats.prompt_tokens, r.stats.cached_tokens), (100, 90));
         assert!(parse_reply(&json!({"error": "x"})).is_err());
+    }
+
+    #[test]
+    fn a_reply_may_take_longer_than_other_requests() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = Client::new(&format!("http://{}", server.local_addr().unwrap()), None, false).unwrap();
+        c.http = ureq::Agent::config_builder().timeout_global(Some(Duration::from_millis(300))).build().into();
+        std::thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            // Takes in the whole request, then waits a second for more.
+            let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+            while s.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {}
+            let text = r#"{"choices": [{"message": {"content": "slow"}}]}"#;
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}", text.len());
+        });
+        assert_eq!(c.chat("m", &[], &Value::Null, 1, 0.0).unwrap().content, "slow");
     }
 
     /// The check runs in a child process, because proxies are read from the environment.
