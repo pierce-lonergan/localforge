@@ -524,8 +524,11 @@ fn apply_edit(text: &str, search: &str, replace: &str) -> Result<String> {
     if let Some(at) = text.find(search) {
         let before = &text[text[..at].rfind('\n').map_or(0, |i| i + 1)..at];
         let partly_indented = !before.is_empty() && before.trim().is_empty();
+        let one_line = !search.trim_end().contains('\n');
+        // The next line would move up behind the indentation that stays.
+        let joins = search.ends_with('\n') && !replace.ends_with('\n');
         ensure!(
-            !partly_indented || search.contains('\n') || !replace.trim_end().contains('\n'),
+            !partly_indented || !(joins || one_line && replace.trim_end().contains('\n')),
             "start the search text at the beginning of its line, with all of its indentation"
         );
         return Ok(text.replacen(search, replace, 1));
@@ -700,7 +703,13 @@ mod tests {
         // One line, found part way into its indentation, does not say how to indent the rest.
         let cut = apply_edit(src, "    return x", "    return 1\n\ndef g(self):\n    return 2");
         assert!(cut.is_err(), "{cut:?}");
+        let cut = apply_edit(src, "    return x\n", "    return 1\n\ndef g(self):\n    return 2\n");
+        assert!(cut.is_err(), "{cut:?}");
         assert!(apply_edit(src, "return x", "return 1").is_ok());
+        assert!(apply_edit(src, "x = 1\n", "x = 2\n").is_ok());
+        // Without its newline, the indentation would end up in front of the next line.
+        let cut = apply_edit(src, "x = 1\n", "");
+        assert!(cut.is_err(), "{cut:?}");
 
         assert!(apply_edit(src, "\treturn x", "x").is_err(), "tabs cannot be matched to spaces");
         let mixed = apply_edit("    if x:\n        go()\n", "if x:\n\tgo()", "if y:\n\tgo()");
