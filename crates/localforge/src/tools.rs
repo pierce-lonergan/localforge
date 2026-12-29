@@ -587,7 +587,9 @@ fn apply_edit(text: &str, search: &str, replace: &str) -> Result<String> {
             !partly_indented || !(joins || one_line && replace.trim_end().contains('\n')),
             "start the search text at the beginning of its line, with all of its indentation"
         );
-        return Ok(text.replacen(search, replace, 1));
+        // A last newline that only the search text has is a slip, unless the edit removes lines.
+        let end = if joins && !replace.is_empty() { "\n" } else { "" };
+        return Ok(text.replacen(search, &format!("{replace}{end}"), 1));
     }
     let lines: Vec<&str> = text.split('\n').collect();
     let want: Vec<&str> = search.trim_matches('\n').split('\n').map(str::trim).collect();
@@ -813,6 +815,10 @@ mod tests {
         // Without its newline, the indentation would end up in front of the next line.
         let cut = apply_edit(src, "x = 1\n", "");
         assert!(cut.is_err(), "{cut:?}");
+
+        // The next line stays on its own line if only the search text ends with a newline.
+        assert_eq!(apply_edit("a\n  b\nc\n", "  b\n", "  x\n  y").unwrap(), "a\n  x\n  y\nc\n");
+        assert_eq!(apply_edit("a\n  b\nc\n", "  b\n", "").unwrap(), "a\nc\n");
 
         assert!(apply_edit(src, "\treturn x", "x").is_err(), "tabs cannot be matched to spaces");
         let mixed = apply_edit("    if x:\n        go()\n", "if x:\n\tgo()", "if y:\n\tgo()");
