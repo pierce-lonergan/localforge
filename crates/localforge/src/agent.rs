@@ -158,7 +158,7 @@ impl Agent<'_> {
             self.notice(chat, w, None);
         }
         self.settle(chat)?;
-        self.make_room(chat)?;
+        self.make_room(chat, estimate_tokens(task))?;
         // Recalled notes go at the end of the user's turn. Putting them in the system
         // prompt would invalidate the cache for everything after it.
         let recall = self.recall(task, &chat.seen)?;
@@ -198,17 +198,20 @@ impl Agent<'_> {
     }
 
     /// Messages and answers are never folded, so a long chat could fill the window for good.
-    /// Then it goes on with only the latest ones.
-    fn make_room(&mut self, chat: &mut Conversation) -> Result<()> {
+    /// Then it goes on with only the latest ones. `next` is the size of the new message.
+    fn make_room(&mut self, chat: &mut Conversation, next: usize) -> Result<()> {
         let limit = (self.prompt_limit() as f64 / chat.scale) as usize;
         let room = limit.saturating_sub(chat.prefix.tokens);
         let used = |c: &Conversation| c.ctx.tokens() - c.prefix.tokens;
-        if used(chat) <= room / 4 * 3 {
+        // The output of one step has to fit as well, because the latest one is never folded.
+        let most = room.saturating_sub(next + self.options.n_ctx / 4).min(room / 4 * 3);
+        if used(chat) <= most {
             return Ok(());
         }
-        while used(chat) > room / 2 && chat.ctx.emergency_sweep().is_some() {}
-        if used(chat) > room / 2 {
-            chat.replay(self.store, self.options.n_ctx, room / 4)?;
+        let most = most.min(room / 2);
+        while used(chat) > most && chat.ctx.emergency_sweep().is_some() {}
+        if used(chat) > most {
+            chat.replay(self.store, self.options.n_ctx, (room.saturating_sub(next) / 3).min(room / 4))?;
         }
         self.notice(chat, "Cleaned up older parts of this chat to make room".into(), None);
         Ok(())
@@ -1196,6 +1199,7 @@ mod app_tests {
         chat: Conversation,
         stop: Stop,
         n_ctx: usize,
+        max_output: u32,
     }
 
     impl App {
@@ -1203,7 +1207,7 @@ mod app_tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::in_memory(&HashEmbedder::new(256)).unwrap();
             let chat = Conversation::new("s", dir.path(), 32_768);
-            Self { dir, store, chat, stop: Stop::default(), n_ctx: 32_768 }
+            Self { dir, store, chat, stop: Stop::default(), n_ctx: 32_768, max_output: 512 }
         }
 
         fn write(&self, name: &str, text: &str) {
@@ -1222,7 +1226,7 @@ mod app_tests {
                 embedder: &HashEmbedder::new(256),
                 tools: &mut tools,
                 project: "p".into(),
-                options: Options { model: "m".into(), n_ctx: self.n_ctx, max_steps: 9, max_output: 512, temperature: 0.0 },
+                options: Options { model: "m".into(), n_ctx: self.n_ctx, max_steps: 9, max_output: self.max_output, temperature: 0.0 },
                 on_event: Box::new(move |e| {
                     on_event(&e, &stop);
                     log.borrow_mut().push(e);
@@ -1524,6 +1528,33 @@ mod app_tests {
             assert!(app.send(&client, &words(210), |_, _| {}).0.is_err());
         }
         assert!(cleaned, "the test needs a chat that is cut back");
+    }
+
+    #[test]
+    fn a_long_chat_has_room_for_a_long_message_and_for_a_step() {
+        let words = |n| "with many words in it ".repeat(n);
+        let uncounted = |mut reply: Value| {
+            reply["usage"] = json!(null);
+            reply
+        };
+        let part = |i: usize| json!({"id": format!("c{i}"), "function": {"name": "read_file", "arguments": json!({"path": "a.txt", "start": 300 * i + 1}).to_string()}});
+        let read = json!({"choices": [{"message": {"tool_calls": [part(0), part(1), part(2)]}}]});
+        for (text, replies) in [(words(1450), vec![says("done")]), ("read a.txt".into(), vec![read, says("done")])] {
+            let mut app = App::new();
+            app.max_output = 4096;
+            app.write("a.txt", &(words(2) + "\n").repeat(900));
+            for i in 0..10 {
+                let (client, _) = fake_server(vec![uncounted(says(&words(315)))]);
+                let (_, events) = app.send(&client, &format!("question {i}"), |_, _| {});
+                assert!(items(&events).len() == 2, "the test needs a chat that is still whole");
+            }
+            let (client, reqs) = fake_server(replies.into_iter().map(uncounted).collect());
+            assert_eq!(app.send(&client, &text, |_, _| {}).0.unwrap().answer, "done");
+            let last = reqs.lock().unwrap().last().unwrap()["messages"].clone();
+            App::check_history(&last);
+            assert!(last.to_string().contains(&text), "the new message must be whole");
+            assert!(last.as_array().unwrap().len() > 4, "the latest answers must stay");
+        }
     }
 
     #[test]

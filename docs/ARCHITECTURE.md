@@ -62,7 +62,7 @@ The agent is a library, `crates/localforge`, with the command line on top. The d
 - **Live text.** Replies are read as a stream. A server that does not stream still works, but its reply shows up in one piece.
 - **Stop.** One flag ends a run. It closes the connection to the model server, ends a running command with everything it started, and counts as a no to an open question. Text that had arrived stays, and every tool call gets a result, so the chat can go on.
 - **Follow-ups.** A chat keeps its working context between messages, so the next message only adds to the prompt. `AGENTS.md` is read when a chat starts or is opened again, not in between.
-- **Earlier chats.** A chat can be opened again from the ledger. The model then gets the latest messages and answers, in at most a quarter of the window, and no tool output. The same happens to an open chat when its messages alone fill half of the room for the prompt.
+- **Earlier chats.** A chat can be opened again from the ledger. The model then gets the latest messages and answers, in at most a quarter of the window, and no tool output. The same happens to an open chat when its messages would leave too little room for the next one and a step of tool output.
 
 Tool output is reported as the model saw it, secrets included. Only the copy in the ledger has them removed.
 
