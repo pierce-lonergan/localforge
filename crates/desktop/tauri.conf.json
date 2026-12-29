@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "LocalForge",
+  "identifier": "dev.localforge.app",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "capabilities": ["main"],
+      "csp": "default-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "LocalForge",
+    "homepage": "https://github.com/pierce-lonergan/localforge",
+    "category": "DeveloperTool",
+    "shortDescription": "A coding agent that runs on your own machine",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "windows/hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/pierce-lonergan/localforge/releases/latest/download/latest.json"],
+      "pubkey": "PUBLIC-KEY-GOES-HERE-UPDATES-ARE-OFF-UNTIL-THEN",
+      "requireSignedVersion": true,
+      "windows": { "installMode": "quiet" }
+    }
+  }
+}

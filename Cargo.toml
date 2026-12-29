@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/localforge-memory", "crates/localforge"]
+members = ["crates/localforge-memory", "crates/localforge", "crates/desktop"]
+# The desktop app needs system packages on Linux, so it is only built when asked for.
+default-members = ["crates/localforge-memory", "crates/localforge"]
 
 [workspace.package]
 version = "0.1.0"

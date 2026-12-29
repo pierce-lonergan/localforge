@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>LocalForge</title>
+  <!-- One bar, bent into an L. Its foot is still hot, and is also the cursor of a prompt.
+       Edges sit on multiples of 64, so they stay sharp at 16, 32 and 48 px. -->
+  <defs>
+    <linearGradient id="dusk" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#64535f"/>
+      <stop offset=".5" stop-color="#40343c"/>
+      <stop offset="1" stop-color="#2b2226"/>
+    </linearGradient>
+    <radialGradient id="cast" gradientUnits="userSpaceOnUse" cx="608" cy="800" r="600">
+      <stop offset="0" stop-color="#ff7a2c" stop-opacity=".52"/>
+      <stop offset=".45" stop-color="#e2561a" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#e2561a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="heat" gradientUnits="userSpaceOnUse" x1="352" y1="192" x2="832" y2="672">
+      <stop offset="0" stop-color="#f7efe9"/>
+      <stop offset=".34" stop-color="#eedfd5"/>
+      <stop offset=".52" stop-color="#ffc792"/>
+      <stop offset=".68" stop-color="#ff9a48"/>
+      <stop offset="1" stop-color="#f1601a"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="224" fill="url(#dusk)"/>
+  <rect width="1024" height="1024" rx="224" fill="url(#cast)"/>
+  <rect x="6" y="6" width="1012" height="1012" rx="218" fill="none" stroke="#fff" stroke-opacity=".1" stroke-width="12"/>
+  <path d="M256 208a16 16 0 0 1 16-16h160a16 16 0 0 1 16 16v400a32 32 0 0 0 32 32h272a16 16 0 0 1 16 16v160a16 16 0 0 1-16 16H352a96 96 0 0 1-96-96z" fill="url(#heat)"/>
+</svg>

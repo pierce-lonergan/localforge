@@ -2,3 +2,5 @@
 .localforge/
 *.gguf
 *.log
+# Written by the Tauri build
+/crates/desktop/gen/
