@@ -304,14 +304,25 @@ impl Tools {
         Ok(true)
     }
 
+    /// Whether a link below `dir` with a watched name leads to `full` or to a folder around it.
+    fn has_watched_link(&self, dir: &Path, full: &Path) -> bool {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+            let path = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_symlink() => {
+                    acts_by_itself(&self.relative(&path)) && path.canonicalize().is_ok_and(|real| full.starts_with(real))
+                }
+                Ok(t) => t.is_dir() && !SKIP_DIRS.iter().any(|d| e.file_name() == **d) && self.has_watched_link(&path, full),
+                Err(_) => false,
+            }
+        })
+    }
+
     /// `asked` is the path from the model, `full` is the file it leads to.
     fn allow_edit(&mut self, asked: &str, full: &Path, text: &str) -> Result<()> {
         let path = self.relative(full);
         // The project may hold a link such as AGENTS.md -> CLAUDE.md. Then both names count.
-        let linked = |name: &&str| self.root.join(name).canonicalize().is_ok_and(|real| full.starts_with(real));
-        let active = acts_by_itself(asked.trim())
-            || acts_by_itself(&path)
-            || ACTIVE_DIRS.iter().chain(ACTIVE_FILES).any(linked);
+        let active = acts_by_itself(asked.trim()) || acts_by_itself(&path) || self.has_watched_link(&self.root, full);
         ensure!(!active || (self.approve)(Ask::Edit { path: &path, text }), "the user declined this edit");
         Ok(())
     }

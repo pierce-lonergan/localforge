@@ -55,7 +55,7 @@ fn a_link_does_not_skip_the_approval() {
     }
     let mut t = Tools::new(dir.path(), Box::new(|_| false)).unwrap();
     let mut create = |path: &str| t.run("edit_file", &json!({"path": path, "search": "", "replace": "x"})).unwrap();
-    for path in [".vscode/tasks.json", "editor/launch.json", ".cargo/config.toml", "conf/new/config.toml", "web/.husky/pre-commit"] {
+    for path in [".vscode/tasks.json", "editor/launch.json", ".cargo/config.toml", "conf/new/config.toml", "web/.husky/pre-commit", "hooks/pre-commit"] {
         assert!(create(path).is_err(), "wrote {path} without approval");
     }
     assert!(create("config/a.toml").is_ok() && create("editors.txt").is_ok());
