@@ -45,13 +45,21 @@ fn main() -> anyhow::Result<()> {
         })
         .invoke_handler(commands::handler())
         .build(tauri::generate_context!())?;
-    app.run(|app, event| {
-        if let RunEvent::Exit = event {
+    let mut by_user = false;
+    app.run(move |app, event| match event {
+        // The window was closed. This does not come when Windows shuts down, or when an
+        // installer or the uninstaller ends the app. Another installer would then be cut off
+        // while it replaces the program, or get in the way of the first.
+        RunEvent::ExitRequested { .. } => by_user = true,
+        RunEvent::Exit => {
             // The window is gone by now, so nobody waits for this.
             app.state::<Arc<Core>>().close();
             log::line("closed");
-            app.state::<Arc<Updates>>().install_at_the_end();
+            if by_user {
+                app.state::<Arc<Updates>>().install_at_the_end();
+            }
         }
+        _ => {}
     });
     Ok(())
 }
