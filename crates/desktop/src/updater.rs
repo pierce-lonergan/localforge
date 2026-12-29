@@ -61,7 +61,7 @@ impl Updates {
         // Ends early if the setting is changed. The sender lives as long as `self`.
         loop {
             let _ = woken.recv_timeout(wait);
-            async_runtime::block_on(self.clone().look(false));
+            async_runtime::block_on(self.clone().look());
             wait = NEXT_LOOK;
         }
     }
@@ -90,9 +90,9 @@ impl Updates {
         }
     }
 
-    /// Look for a new version and start to download it. A failure is only told to a user who
-    /// `asked`, because being offline is normal.
-    pub async fn look(self: Arc<Self>, asked: bool) -> Status {
+    /// Look for a new version and start to download it. After a failure nobody knows whether
+    /// this is the newest version, so that is what the page gets to hear.
+    pub async fn look(self: Arc<Self>) -> Status {
         if !self.on() {
             return self.tell(State::Off.into());
         }
@@ -107,7 +107,7 @@ impl Updates {
                 log::line(&format!("downloading version {}", update.version));
                 let status = self.tell(Status::found(State::Downloading, &update.version, update.body.as_deref()));
                 async_runtime::spawn(async move {
-                    self.download(update, asked).await;
+                    self.download(update).await;
                     drop(one);
                 });
                 status
@@ -118,7 +118,7 @@ impl Updates {
                 lock(&self.ready).take();
                 self.settled(State::None)
             }
-            Err(e) => self.failed(&e, asked),
+            Err(e) => self.failed(&e),
         }
     }
 
@@ -128,7 +128,7 @@ impl Updates {
         self.app.updater_builder().timeout(ANSWER_LIMIT).on_before_exit(|| {}).build()?.check().await
     }
 
-    async fn download(&self, mut update: Update, asked: bool) {
+    async fn download(&self, mut update: Update) {
         update.timeout = Some(DOWNLOAD_LIMIT);
         let status = |percent| Status { percent, ..Status::found(State::Downloading, &update.version, update.body.as_deref()) };
         let mut progress = Progress::default();
@@ -145,14 +145,14 @@ impl Updates {
                 self.settled(State::None);
             }
             Err(e) => {
-                self.failed(&e, asked);
+                self.failed(&e);
             }
         }
     }
 
-    fn failed(&self, error: &Error, asked: bool) -> Status {
+    fn failed(&self, error: &Error) -> Status {
         log::line(&format!("no update: {error}"));
-        self.settled(if asked { State::Failed } else { State::None })
+        self.settled(State::Failed)
     }
 
     /// Tell that a download is ready, or else this state. The setting may have changed.

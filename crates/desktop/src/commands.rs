@@ -156,7 +156,7 @@ async fn add_note(core: State<'_, Arc<Core>>, project: PathBuf, kind: AtomKind, 
 
 #[tauri::command]
 async fn check_update(updates: State<'_, Arc<Updates>>) -> Answer<Status> {
-    Ok(updates.inner().clone().look(true).await)
+    Ok(updates.inner().clone().look().await)
 }
 
 #[tauri::command]
