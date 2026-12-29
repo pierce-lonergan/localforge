@@ -42,6 +42,9 @@ pub fn guard(command: &[std::ffi::OsString]) -> Result<()> {
     }
 }
 
+/// Between the error and the end of the server's log, when the server ends too early.
+pub(crate) const LOG_TAIL: &str = ". Last log lines:\n";
+
 pub struct Server {
     child: Child,
     pub client: Client,
@@ -119,7 +122,7 @@ impl Server {
                 let text = String::from_utf8_lossy(&text);
                 let lines: Vec<&str> = text.lines().collect();
                 let tail = lines[lines.len().saturating_sub(12)..].join("\n");
-                bail!("llama-server stopped early ({status}). Last log lines:\n{tail}");
+                bail!("llama-server stopped early ({status}){LOG_TAIL}{tail}");
             }
             if self.client.healthy() {
                 ensure!(

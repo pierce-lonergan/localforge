@@ -102,6 +102,25 @@ const HINTS: &[(&str, &str)] = &[
     ("; pass --allow-remote to send your code there", "Your code is only sent to a model server on this computer."),
 ];
 
+/// What llama-server writes when it cannot start, and what a user can do about it.
+const LOGS: &[(&str, &str)] = &[
+    ("unable to allocate", MEMORY),
+    ("failed to allocate", MEMORY),
+    ("unknown model architecture", "This llama-server does not know this kind of model. Update Ollama or llama.cpp, or choose another model."),
+    ("invalid argument", "This llama-server does not know a setting that LocalForge needs. Update Ollama or llama.cpp."),
+];
+const MEMORY: &str = "There is not enough free memory for this model. Close other programs, or choose a smaller model or a smaller context window in the settings.";
+
+/// The end of the server's log is too long for a sentence, so only the line that says most
+/// is kept. The first complaint is the cause of the later ones.
+fn without_log(text: &str) -> Option<(String, Option<&'static str>)> {
+    let (first, log) = text.split_once(crate::server::LOG_TAIL)?;
+    let known = LOGS.iter().find_map(|(sign, hint)| Some((log.lines().find(|l| l.contains(sign))?, *hint)));
+    let line = known.map(|(line, _)| line).or_else(|| log.lines().rfind(|l| !l.trim().is_empty()));
+    let text = line.map_or(first.to_owned(), |l| format!("{first}. It said: {}", crate::show::safe_line(l.trim())));
+    Some((text, known.map(|(_, hint)| hint)))
+}
+
 impl Event {
     pub fn status(state: State) -> Self {
         Event::Status { state, seconds: None }
@@ -120,6 +139,10 @@ impl Event {
         if let Some((advice, instead)) = HINTS.iter().find(|(advice, _)| text.contains(advice)) {
             text = text.replace(advice, "");
             hint = Some(*instead);
+        } else if let Some((short, advice)) = without_log(&text) {
+            (text, hint) = (short, advice);
+        } else if text.contains("steps without finishing") {
+            hint = Some("Nothing is lost. Write \"go on\" and it continues from here.");
         } else if text.contains("no longer fits") || error.downcast_ref().is_some_and(ServerError::is_too_long) {
             hint = Some("Start a new chat, or choose a larger context window in the settings.");
         }
@@ -196,6 +219,14 @@ mod tests {
         let long = ServerError { status: 400, body: "exceed_context_size\u{1b}".into() };
         let (text, hint) = ending(long.into());
         assert!(!text.contains('\u{1b}') && hint.unwrap().contains("new chat"));
+        assert!(ending(anyhow!("stopped after 40 steps without finishing")).1.unwrap().contains("go on"));
+        let early = |log: &str| ending(anyhow!("llama-server stopped early (exit code: 1){}{log}", crate::server::LOG_TAIL));
+        let (text, hint) = early("load: 1\nalloc: unable to allocate CPU buffer\nerror loading model\nexiting\n");
+        assert_eq!(text, "llama-server stopped early (exit code: 1). It said: alloc: unable to allocate CPU buffer");
+        assert!(hint.unwrap().contains("free memory"));
+        assert!(early("error: invalid argument: -fit").1.unwrap().contains("Update"));
+        assert_eq!(early("one\ntwo\n\n"), ("llama-server stopped early (exit code: 1). It said: two".into(), None));
+        assert_eq!(early("").0, "llama-server stopped early (exit code: 1)");
         assert_eq!(ending(anyhow!("cause").context("what failed")), ("what failed: cause".into(), None));
         assert_eq!(Event::ending(&Err(anyhow!(Stopped).context("loading"))), Event::Stopped);
     }
