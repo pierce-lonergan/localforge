@@ -280,7 +280,7 @@ impl Parts {
         // The counts come in the last parts, which may have no choices.
         let choice = &v["choices"][0];
         for (kept, new) in [(&mut self.usage, &v["usage"]), (&mut self.timings, &v["timings"]), (&mut self.finish, &choice["finish_reason"])] {
-            if !new.is_null() {
+            if !new.is_null() && new != "" {
                 *kept = new.clone();
             }
         }
@@ -528,6 +528,8 @@ mod tests {
         for (body, want) in [
             (String::new(), "broke off"),
             (text.clone(), "broke off"),
+            // Some servers write an empty reason until there is one.
+            (text.replace("null", "\"\""), "broke off"),
             (format!("{text}data: {{\"choices\": [{{\"del"), "not JSON"),
             (event(json!({"tool_calls": ["oops"]})), "not an object"),
             ((0..300).map(|i| event(json!({"tool_calls": [{"index": i}]}))).collect(), "too many"),
