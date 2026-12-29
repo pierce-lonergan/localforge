@@ -73,7 +73,7 @@ Tool output is reported as the model saw it, secrets included. Only the copy in 
 - **Page and app.** The page can call the app's commands and listen to its events, and nothing else. It cannot load anything from the internet or leave the app. The app checks each path and value that the page sends.
 - **Without a window.** Settings, model finding, chats and runs are in a part that does not know Tauri, `src/core.rs` and its neighbours, so tests need no window.
 - **Runs.** There is one at a time, in its own thread. The model server stays between runs and is replaced when the model settings change. A second copy of the app watches it and stops it, even if the app is killed.
-- **Models.** They are found in the folders of Ollama, LM Studio and Hugging Face. No other places are searched.
+- **Models.** They are found in the folders of Ollama, LM Studio and Hugging Face, and directly in the Downloads folder. No other places are searched.
 - **Files.** Notes, chats, `settings.json` and a short log are in `%LOCALAPPDATA%\localforge`. The log has no chat text. The program is in `%LOCALAPPDATA%\Programs\LocalForge`. Uninstalling removes the program and leaves the first folder alone.
 - **Updates.** The app looks shortly after the start and every six hours, and downloads by itself. A download counts only if it is signed with the project's key for exactly that version. It is installed when the user asks for it or closes the app, never during a run. Copies that were not installed do not update. See [Releasing](RELEASING.md).
 

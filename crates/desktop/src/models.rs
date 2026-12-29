@@ -1,6 +1,8 @@
 //! Finds models that other programs have downloaded. It only looks in the folders that these
-//! programs use, never through a whole drive.
+//! programs use and in the user's downloads, never through a whole drive.
 
+use localforge::gguf::Gguf;
+use localforge::plan::Shape;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -27,12 +29,16 @@ pub struct Places {
     pub lm_studio: Vec<PathBuf>,
     /// Each with one `models--...` folder per repository.
     pub hugging_face: Vec<PathBuf>,
+    /// Where the browser puts files. Only the folder itself is searched.
+    pub downloads: Option<PathBuf>,
 }
 
 impl Places {
     pub fn of_this_user() -> Self {
         let home = std::env::home_dir().filter(|h| h.is_absolute());
-        Self::new(home.as_deref(), |name| std::env::var_os(name).map(PathBuf::from).or_else(|| saved_variable(name)))
+        let places = Self::new(home.as_deref(), |name| std::env::var_os(name).map(PathBuf::from).or_else(|| saved_variable(name)));
+        // From the system, because the folder can be moved to another drive.
+        Self { downloads: dirs::download_dir().filter(|d| d.is_absolute()), ..places }
     }
 
     fn new(home: Option<&Path>, var: impl Fn(&str) -> Option<PathBuf>) -> Self {
@@ -47,6 +53,7 @@ impl Places {
             hugging_face: [
                 var("HF_HUB_CACHE"), var("HUGGINGFACE_HUB_CACHE"), var("HF_HOME").map(hub), at(".cache/huggingface/hub"),
             ].into_iter().flatten().collect(),
+            downloads: None,
         }
     }
 }
@@ -77,6 +84,7 @@ pub fn find(places: &Places) -> Vec<Found> {
     let mut found: Vec<Found> = places.ollama.iter().flat_map(|d| ollama(d)).collect();
     found.extend(places.lm_studio.iter().flat_map(|d| gguf_files(d, 4, "LM Studio")));
     found.extend(places.hugging_face.iter().flat_map(|d| hugging_face(d)));
+    found.extend(places.downloads.iter().flat_map(|d| gguf_files(d, 1, "Downloads")).filter(|m| is_whole(&m.path)));
     found.sort_by_cached_key(|m| (m.name.to_lowercase(), m.source));
     let mut seen = HashSet::new();
     found.retain(|m| m.path.canonicalize().is_ok_and(|real| seen.insert(real)));
@@ -131,6 +139,15 @@ fn gguf_files(dir: &Path, depth: usize, source: &'static str) -> Vec<Found> {
     let is_model = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) && !is_split(p);
     let model = |p: PathBuf| listed(p.file_stem()?.to_string_lossy().into_owned(), p, source);
     files(dir, depth).into_iter().filter(is_model).filter_map(model).collect()
+}
+
+/// Whether the agent could plan for this file. Some programs download under the final name, and
+/// people also download models that make pictures or sound.
+fn is_whole(path: &Path) -> bool {
+    // aria2 gives a file its full size at once, and keeps a second one next to it until the end.
+    let mut unfinished = path.as_os_str().to_owned();
+    unfinished.push(".aria2");
+    !Path::new(&unfinished).exists() && Gguf::open(path).and_then(|g| Shape::from_gguf(&g)).is_ok()
 }
 
 /// The model in this file, if it is one to chat with.
@@ -230,6 +247,21 @@ pub(crate) mod tests {
         b
     }
 
+    /// A whole model with two empty layers.
+    fn whole(arch: &str) -> Vec<u8> {
+        let text = |t: &str| [&(t.len() as u64).to_le_bytes(), t.as_bytes()].concat();
+        let mut b = [&b"GGUF"[..], &3u32.to_le_bytes(), &2u64.to_le_bytes(), &3u64.to_le_bytes()].concat();
+        b.extend([text("general.architecture"), 8u32.to_le_bytes().into(), text(arch)].concat());
+        for (key, n) in [("block_count", 2u32), ("attention.head_count", 1)] {
+            b.extend([text(&format!("{arch}.{key}")), 4u32.to_le_bytes().into(), n.to_le_bytes().into()].concat());
+        }
+        for (name, offset) in [("blk.0.x", 0u64), ("blk.1.x", 64)] {
+            b.extend([text(name), 1u32.to_le_bytes().into(), 8u64.to_le_bytes().into(), vec![0; 4], offset.to_le_bytes().into()].concat());
+        }
+        b.resize(b.len().next_multiple_of(32) + 128, 0);
+        b
+    }
+
     fn put(path: PathBuf, content: impl AsRef<[u8]>) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
@@ -292,6 +324,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn whole_models_in_the_downloads_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = dir.path().join("Downloads");
+        let model = whole("llama");
+        put(downloads.join("Coder-Q4_K.gguf"), &model);
+        put(downloads.join("Upper.GGUF"), &model);
+        // Under way in Chrome or Edge, in Firefox, in aria2, and in a program that writes the
+        // file from its start to its end.
+        put(downloads.join("Chrome.gguf.crdownload"), &model);
+        put(downloads.join("Unconfirmed 1.crdownload"), &model);
+        put(downloads.join("Firefox.gguf"), "");
+        put(downloads.join("Firefox.abc.gguf.part"), &model);
+        put(downloads.join("Aria.gguf"), &model);
+        put(downloads.join("Aria.gguf.aria2"), "x");
+        put(downloads.join("Curl.gguf"), &model[..model.len() - 100]);
+        // Not to chat with: other kinds, a part, a page saved under the name, a picture model.
+        put(downloads.join("mmproj.gguf"), whole("clip"));
+        put(downloads.join("embed.gguf"), whole("nomic-bert"));
+        put(downloads.join("Big-00001-of-00002.gguf"), &model);
+        put(downloads.join("page.gguf"), "<!doctype html>");
+        put(downloads.join("flux.gguf"), gguf("flux"));
+        put(downloads.join("notes.txt"), "x");
+        // Only the folder itself.
+        put(downloads.join("archive/Deep.gguf"), &model);
+        std::fs::create_dir(downloads.join("folder.gguf")).unwrap();
+        let places = Places { downloads: Some(downloads.clone()), ..Places::default() };
+        assert_eq!(names(&find(&places)), [("Coder-Q4_K", "Downloads"), ("Upper", "Downloads")]);
+
+        // LM Studio can use the same folder.
+        let both = find(&Places { lm_studio: vec![downloads.clone()], ..places });
+        assert_eq!(both.iter().filter(|m| m.name == "Coder-Q4_K").count(), 1);
+        assert!(find(&Places { downloads: Some(dir.path().join("gone")), ..Places::default() }).is_empty());
+    }
+
+    #[test]
     fn folders_come_from_the_home_folder_and_the_environment() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
@@ -307,6 +374,8 @@ pub(crate) mod tests {
         assert_eq!(places.lm_studio, [other.clone(), home.join(".lmstudio/models"), home.join(".cache/lm-studio/models")]);
         assert_eq!(places.hugging_face, [other.join("hf"), home.join(".cache/huggingface/hub")]);
         assert!(find(&Places::new(None, |_| None)).is_empty());
+        let downloads = Places::of_this_user().downloads;
+        assert!(!cfg!(windows) || downloads.is_some_and(|d| d.is_absolute()));
     }
 
     #[test]

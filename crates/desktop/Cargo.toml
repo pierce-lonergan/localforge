@@ -21,6 +21,7 @@ tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
 anyhow.workspace = true
+dirs = "7"
 localforge = { path = "../localforge" }
 localforge-memory = { path = "../localforge-memory" }
 serde.workspace = true
