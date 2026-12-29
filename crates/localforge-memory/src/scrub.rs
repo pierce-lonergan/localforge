@@ -33,7 +33,9 @@ static KEYED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(\b[a-z][a-z0-9+.\-]*://[^\s/:@]*:)[^\s/@]+@",
         // There can be a type before the value, as in `KEY: &str = "..."`. It has no digits, so
         // that it cannot be the value.
-        r#"(?i)(\b[a-z0-9_\-]*(?:api[_-]?key|secret|token|passwd|password)["']?\??\s*(?:[:=]|:[^=,;(){}!"\n0-9]{1,60}=)\s*["'])[^"'\s]{8,}"#,
+        r#"(?i)(\b[a-z0-9_\-]*(?:api[_-]?key|secret|token|passwd|password)["']?\??\s*(?:[:=]|:[^=,;(){}!"\n0-9]{0,60}=)\s*["'])[^"'\s]{8,}"#,
+        // PHP, as in wp-config.php. The keys there have spaces in them.
+        r#"(\bdefine\(\s*["'][A-Z0-9_]*(?:KEY|SALT|SECRET|TOKEN|PASSWORD|PASSWD)["']\s*,\s*["'])[^"'\n]{6,}"#,
         // A whole line of a .env file, also with the `file:line:` of a search in front.
         // The word has to end a part of the name: API_KEY_PROD, but not KEYBOARD or TOKENIZER.
         r"(?m)(^(?:[^:\n]+:[0-9]+:)?\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)S?[0-9]*(?:_[A-Z0-9_]*)?=)[^\s]{6,}",
@@ -48,11 +50,15 @@ static KEYED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 
 /// A name that suggests a secret, then a value. Tool calls are stored as JSON text, so the
 /// quotes around the value may be escaped. `is_secret_value` decides on the value.
-static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)((?:\b|--)[a-z0-9_\-]*(?:(?:api|access|secret|private|primary|encryption)[_-]?key|secret|token|passwd|password|passphrase|[_-]pass|pwd)[\\"']*\??\s*(?::[^=,;(){}!"\\\n0-9]{1,60}=|[:=])\s*[\\"']*)([^\s"'\\;,]{8,})"#,
-    )
-    .expect("static pattern")
+static NAMED: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+    const NAME: &str = r"[a-z0-9_\-]*(?:(?:api|access|secret|private|encryption)[ _-]?key|primary[_-]?key|secret|token|passwd|password|passphrase|[_-]pass|pwd)";
+    [
+        // `=>` in PHP and Ruby. Without a quote after it, the body of a function starts there.
+        format!(r#"(?i)((?:\b|--){NAME}[\\"']*\??\s*(?::[^=,;(){{}}!"\\\n0-9]{{0,60}}=|=>\s*\\?["']|[:=])\s*[\\"']*)([^\s"'\\;,]{{8,}})"#),
+        // `--token VALUE`, but not `--password --port=3307`.
+        format!(r#"(?i)(--{NAME}[ \t]+[\\"']*)([^\s"'\\;,\-][^\s"'\\;,]{{7,}})"#),
+    ]
+    .map(|p| Regex::new(&p).expect("static pattern"))
 });
 
 /// Has a letter and a digit, and does not read as code such as `env.API_KEY2` or `f(x1)`.
@@ -108,16 +114,20 @@ pub fn scrub(text: &str) -> (String, usize) {
             })
             .into_owned();
     }
-    out = NAMED
-        .replace_all(&out, |c: &Captures| {
-            let rest = &out[c.get(0).map_or(0, |m| m.end())..];
-            if c[0].contains(MASK) || !is_secret_value(&c[2]) || is_type_or_folder(&c[1], &c[2], rest) {
-                return c[0].to_owned();
-            }
-            hits += 1;
-            format!("{}{MASK}", &c[1])
-        })
-        .into_owned();
+    for re in NAMED.iter() {
+        out = re
+            .replace_all(&out, |c: &Captures| {
+                let rest = &out[c.get(0).map_or(0, |m| m.end())..];
+                // Laravel: `'password' => 'required|min:8'`.
+                let is_rule = c[1].contains("=>") && c[2].contains('|');
+                if c[0].contains(MASK) || is_rule || !is_secret_value(&c[2]) || is_type_or_folder(&c[1], &c[2], rest) {
+                    return c[0].to_owned();
+                }
+                hits += 1;
+                format!("{}{MASK}", &c[1])
+            })
+            .into_owned();
+    }
     out = CANDIDATE
         .replace_all(&out, |c: &Captures| {
             if looks_random(&c[0]) {
@@ -274,6 +284,13 @@ mod tests {
             "def connect(host, password: str = \"correcthorse99\"):",
             r#"{"arguments":"{\"replace\":\"const API_KEY: SecretString = \\\"correcthorse99\\\"\"}"}"#,
             "password: correcthorse99 name = 'localhost'",
+            "password := \"correcthorse99\"",
+            "'password' => 'correcthorse99',",
+            "define( 'DB_PASSWORD', 'correcthorse99' );",
+            "define('AUTH_KEY', 'x9$k(Lq 8f#zPw!2 correcthorse99 rT@5');",
+            "deploy --token correcthorse99 --port=3307",
+            "deploy --api-key 'correcthorse99'",
+            "The staging server uses the API key: correcthorse99",
         ] {
             let (out, hits) = scrub(text);
             assert!(hits == 1 && !out.contains("correcthorse99"), "{out}");
@@ -315,6 +332,12 @@ mod tests {
             "if token: kind != \"placeholder\"",
             "password: String,\nname = \"placeholder\"",
             "AbstractSingletonProxyFactoryBean2Test3Impl4Cases",
+            "token := parseV2(input)",
+            "'password' => 'required|string|min:8',",
+            "Error::BadPassword => \"incorrect password\",",
+            "tokens.map(token => normalizeV2)",
+            "mysql --password --port=3307 shop",
+            "the primary key: order_id_v2",
         ] {
             assert_eq!(scrub(text), (text.to_owned(), 0));
         }
