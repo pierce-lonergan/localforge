@@ -839,8 +839,9 @@ mod long_session_tests {
         let key = "aB3/dE6+gH9/jK2x".repeat(4) + "\n";
         let pem = format!("-----BEGIN {0} KEY-----\n{1}-----END {0} KEY-----\n", "PRIVATE", key.repeat(50));
         // Its first line falls into the part that is left out, and its last lines do not.
-        std::fs::write(dir.path().join("a.txt"), format!("{}{pem}{}", "text\n".repeat(1400), "text\n".repeat(800))).unwrap();
-        let shell = if cfg!(windows) { "Get-Content a.txt; exit 3" } else { "cat a.txt; exit 3" };
+        std::fs::write(dir.path().join("a.txt"), format!("{}{pem}{}", "text\n".repeat(1700), "text\n".repeat(900))).unwrap();
+        // With -Raw the line endings stay the same, so both shells print a text of the same length.
+        let shell = if cfg!(windows) { "Get-Content -Raw a.txt; exit 3" } else { "cat a.txt; exit 3" };
         let (_, sent) = scripted(dir.path(), &mut store, 65_536, 1.0, move |n, _| match n {
             0 => Some(("search", json!({"text": "needle"}))),
             1 => Some(("run_command", json!({"command": shell}))),
