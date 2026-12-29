@@ -5,7 +5,7 @@
 
 use crate::agent::render;
 use crate::llm::Client;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use localforge_memory::context::{Message, Role, Strategy, SweepPolicy, WorkingContext};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -33,7 +33,9 @@ pub fn run(client: &Client, model: &str, n_ctx: usize, steps: usize, mut progres
     let mut rows = Vec::new();
     // The first request pays for GPU start-up, so make one that is not counted.
     let warm_up = json!({"role": "user", "content": "Warm-up text for the server. ".repeat(400)});
-    client.chat(model, &[warm_up], &Value::Null, 1, 0.0)?;
+    let first = client.chat(model, &[warm_up], &Value::Null, 1, 0.0)?.stats;
+    // Zero tokens out of zero would look like a perfect hit rate.
+    ensure!(first.prompt_tokens > 0, "this server does not report token counts, so there is nothing to measure");
     for (i, &(name, strategy, volatile)) in CASES.iter().enumerate() {
         let policy = SweepPolicy { strategy, ..SweepPolicy::for_window(n_ctx) };
         // A different first line per case, so no case can reuse another's cache.
@@ -95,4 +97,19 @@ pub fn table(rows: &[Row]) -> String {
         );
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tests::{fake_server, says};
+
+    #[test]
+    fn a_server_without_token_counts_does_not_get_a_perfect_score() {
+        let silent = json!({"choices": [{"message": {"content": "ok"}}]});
+        let bench = |reply: Value| run(&fake_server(vec![reply; 5]).0, "m", 32_768, 1, |_| {});
+        let err = bench(silent).unwrap_err().to_string();
+        assert!(err.contains("token counts"), "{err}");
+        assert!(bench(says("ok")).unwrap().iter().all(|r| r.prompt_tokens == 500 && r.hit_rate == 0.0));
+    }
 }
