@@ -99,6 +99,7 @@ fn shown_name<S: Serializer>(tool: &str, s: S) -> Result<S::Ok, S::Error> {
 const HINTS: &[(&str, &str)] = &[
     ("; try a higher --max-output", "Ask for a smaller step, such as one file at a time."),
     ("; install llama.cpp or pass --server-bin", "Install Ollama or llama.cpp, or choose llama-server in the settings."),
+    ("; pass --allow-remote to send your code there", "Your code is only sent to a model server on this computer."),
 ];
 
 impl Event {
@@ -189,6 +190,9 @@ mod tests {
         };
         let (text, hint) = ending(anyhow!("llama-server not found; install llama.cpp or pass --server-bin"));
         assert!(text == "llama-server not found" && hint.unwrap().contains("Ollama"));
+        let remote = crate::llm::Client::new("http://192.168.1.5:8080", None, false).err().unwrap();
+        let (text, hint) = ending(remote);
+        assert!(text == "192.168.1.5 is not this machine" && hint.unwrap().contains("this computer"), "{text}");
         let long = ServerError { status: 400, body: "exceed_context_size\u{1b}".into() };
         let (text, hint) = ending(long.into());
         assert!(!text.contains('\u{1b}') && hint.unwrap().contains("new chat"));
