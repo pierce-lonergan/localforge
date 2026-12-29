@@ -38,10 +38,13 @@ static KEYED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r#"(\bdefine\(\s*["'][A-Z0-9_]*(?:KEY|SALT|SECRET|TOKEN|PASSWORD|PASSWD)["']\s*,\s*["'])[^"'\n]{6,}"#,
         // A whole line of a .env file, also with the `file:line:` of a search in front.
         // The word has to end a part of the name: API_KEY_PROD, but not KEYBOARD or TOKENIZER.
-        r"(?m)(^(?:[^:\n]+:[0-9]+:)?\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)S?[0-9]*(?:_[A-Z0-9_]*)?=)[^\s]{6,}",
+        // Only a value in quotes can have spaces.
+        r#"(?m)(^(?:[^:\n]+:[0-9]+:)?\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)S?[0-9]*(?:_[A-Z0-9_]*)?=)(?:(?:"(?:[^"\\\n]|\\.){6,}"|'[^'\n]{6,}')[^\s]*|[^\s]{6,})"#,
         // Any value under a name that ends in PASSWORD or SECRET elsewhere in a line. It may
         // not start like code, and a quote or a backslash can end the text around it.
         r#"(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET)=)[^\s\\"'$({<]{6}[^\s\\"']*"#,
+        // Google shows app passwords as four groups of four letters.
+        r#"((?i:\b[a-z0-9_]*(?:pass|passwd|password|pwd))["']?\s*[:=]\s*)["'][a-z]{4}(?: [a-z]{4}){3}["']"#,
     ]
     .iter()
     .map(|p| Regex::new(p).expect("static pattern"))
@@ -234,6 +237,16 @@ mod tests {
                 assert_eq!(scrub(&format!("{name}{value}\nA=1")).0, format!("{name}[REDACTED]\nA=1"));
             }
         }
+    }
+
+    #[test]
+    fn a_quoted_password_with_spaces_leaves_nothing_behind() {
+        for value in ["\"abcd efgh ijkl mnop\"", "'correct horse battery staple'", "\"a \\\"b\\\" correct horse\"", "'abcdef'ghijkl"] {
+            assert_eq!(scrub(&format!("SMTP_PASSWORD={value} # mail\nA=1")).0, "SMTP_PASSWORD=[REDACTED] # mail\nA=1");
+        }
+        assert_eq!(scrub("EMAIL_HOST_PASSWORD = \"abcd efgh ijkl mnop\"").0, "EMAIL_HOST_PASSWORD = [REDACTED]");
+        let rule = "password: \"must have more than 8 characters\"";
+        assert_eq!(scrub(rule).0, rule);
     }
 
     #[test]
