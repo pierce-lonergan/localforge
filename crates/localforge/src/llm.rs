@@ -232,6 +232,25 @@ struct CallParts {
     args: String,
 }
 
+impl CallParts {
+    /// Whether a piece that does not have the id of this call belongs to it all the same.
+    fn goes_on(&self, id: &str, name: &str, args: &Value) -> bool {
+        // The first piece of a call has the name. Some servers make up an id for every piece.
+        if name.is_empty() {
+            return true;
+        }
+        let other_id = !id.is_empty() && !self.id.is_empty();
+        let other_name = !self.name.is_empty() && self.name != name;
+        if other_id || other_name {
+            return false;
+        }
+        // The braces are looked at first, because reading the arguments for each piece is slow.
+        let starts = args.is_object() || args.as_str().is_some_and(|a| a.trim_start().starts_with('{'));
+        let ended = || self.args.trim_end().ends_with('}') && serde_json::from_str::<Value>(&self.args).is_ok();
+        !(starts && ended())
+    }
+}
+
 impl Parts {
     fn add(&mut self, v: &Value, on_piece: &mut dyn FnMut(Piece)) -> Result<()> {
         if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
@@ -261,10 +280,13 @@ impl Parts {
     fn add_call(&mut self, c: &Value) -> Result<()> {
         ensure!(c.is_object(), "the reply has a tool call that is not an object");
         let (index, id) = (c["index"].as_u64(), c["id"].as_str().unwrap_or_default());
+        let (name, args) = (c["function"]["name"].as_str().unwrap_or_default(), &c["function"]["arguments"]);
         // Some servers leave out the index, or give every call the same one. Then the id tells
-        // where a new call starts.
-        let same = |old: &&mut CallParts| (index.is_none() || old.index == index) && (id.is_empty() || old.id.is_empty() || old.id == id);
-        let at = match self.calls.iter_mut().rev().find(same) {
+        // where a new call starts, or else the name and the arguments.
+        let here = |old: &CallParts| index.is_none() || old.index == index;
+        let same_id = self.calls.iter().rposition(|old| here(old) && !id.is_empty() && old.id == id);
+        let same = same_id.or_else(|| self.calls.iter().rposition(|old| here(old) && old.goes_on(id, name, args)));
+        let at = match same.and_then(|i| self.calls.get_mut(i)) {
             Some(old) => old,
             None => {
                 ensure!(self.calls.len() < 256, "the reply has too many tool calls");
@@ -276,9 +298,9 @@ impl Parts {
             at.id = id.to_owned();
         }
         if at.name.is_empty() {
-            at.name = c["function"]["name"].as_str().unwrap_or_default().to_owned();
+            at.name = name.to_owned();
         }
-        match &c["function"]["arguments"] {
+        match args {
             Value::Null => {}
             Value::String(s) => at.args += s,
             other => at.args = other.to_string(),
@@ -456,6 +478,28 @@ mod tests {
             let calls = stream(&body).0.unwrap().calls;
             assert_eq!(calls.iter().map(|c| c.args.as_ref().unwrap()["x"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3], "{index}");
             assert!(calls.iter().all(|c| c.name == "f"));
+        }
+    }
+
+    /// Pieces as other servers send them: the index and id of a call, its name and arguments.
+    #[test]
+    fn calls_are_told_apart_by_their_names_as_well() {
+        let piece = |(index, id, name, args): &(Value, Value, Value, &str)| json!({"index": index, "id": id, "function": {"name": name, "arguments": args}});
+        let calls = |pieces: &[(Value, Value, Value, &str)], at_once: bool| {
+            let pieces: Vec<Value> = pieces.iter().map(piece).collect();
+            let events = if at_once { event(json!({"tool_calls": pieces})) } else { pieces.iter().map(|p| event(json!({"tool_calls": [p]}))).collect() };
+            let calls = stream(&(events + &end("tool_calls"))).0.unwrap().calls;
+            calls.iter().map(|c| format!("{} {}", c.name, c.args.as_ref().map_or("broken".into(), Value::to_string))).collect::<Vec<_>>()
+        };
+        let none = || Value::Null;
+        for at_once in [true, false] {
+            // Whole calls without an index or an id.
+            assert_eq!(calls(&[(none(), none(), json!("f"), "{\"x\":1}"), (none(), none(), json!("g"), "{}")], at_once), ["f {\"x\":1}", "g {}"]);
+            assert_eq!(calls(&[(json!(0), json!(""), json!("f"), "{\"x\":1}"), (json!(0), json!(""), json!("f"), "{\"x\":2}")], at_once), ["f {\"x\":1}", "f {\"x\":2}"]);
+            // A new id with every piece, but the name only with the first.
+            assert_eq!(calls(&[(json!(0), json!("a"), json!("f"), ""), (json!(0), json!("b"), none(), "{\"x\":"), (json!(0), json!("c"), none(), "1}")], at_once), ["f {\"x\":1}"]);
+            // Text that looks like the end of one call and the start of another.
+            assert_eq!(calls(&[(json!(0), none(), json!("f"), "{\"x\":\"}"), (json!(0), none(), json!("f"), "{\"}")], at_once), ["f {\"x\":\"}{\"}"]);
         }
     }
 
