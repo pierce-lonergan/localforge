@@ -9,6 +9,9 @@ use std::path::Path;
 
 const MAX_STRING: u64 = 16 << 20;
 const MAX_ITEMS: u64 = 4 << 20;
+/// Bytes of the header to keep in memory. Real ones need well under a tenth of this, because
+/// vocabularies are skipped. A file made to fill the memory would end the whole program.
+const MAX_KEPT: u64 = 64 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Meta {
@@ -62,6 +65,7 @@ impl Gguf {
 struct Input<R> {
     inner: R,
     len: u64,
+    kept: u64,
 }
 
 impl<R: Read + Seek> Input<R> {
@@ -79,9 +83,17 @@ impl<R: Read + Seek> Input<R> {
         Ok(u64::from_le_bytes(self.bytes()?))
     }
 
+    fn keep(&mut self, bytes: u64) -> Result<()> {
+        self.kept += bytes;
+        ensure!(self.kept <= MAX_KEPT, "the header is too large to be plausible");
+        Ok(())
+    }
+
     fn string(&mut self) -> Result<String> {
         let n = self.u64()?;
         ensure!(n <= MAX_STRING && n <= self.len, "string length {n} is not plausible");
+        // Also counts what an entry takes without its text.
+        self.keep(n + 64)?;
         let mut b = vec![0u8; n as usize];
         self.inner.read_exact(&mut b)?;
         Ok(String::from_utf8_lossy(&b).into_owned())
@@ -124,6 +136,7 @@ impl<R: Read + Seek> Input<R> {
                 match item {
                     // Per-layer settings are short; token tables are long and not needed.
                     0..=5 | 7 | 10 | 11 if n <= 4096 => {
+                        self.keep(n * 8)?;
                         let mut v = Vec::with_capacity(n as usize);
                         for _ in 0..n {
                             v.extend(self.int(item)?);
@@ -150,7 +163,7 @@ impl<R: Read + Seek> Input<R> {
 }
 
 fn parse(inner: impl Read + Seek, len: u64) -> Result<Gguf> {
-    let mut r = Input { inner, len };
+    let mut r = Input { inner, len, kept: 0 };
     ensure!(&r.bytes::<4>()? == b"GGUF", "not a GGUF file");
     let version = r.u32()?;
     ensure!((2..=3).contains(&version), "GGUF version {version} is not supported");
@@ -301,6 +314,39 @@ pub(crate) mod tests {
                 b[i] = v;
                 let _ = read(b);
             }
+        }
+    }
+
+    #[test]
+    fn a_header_that_would_fill_the_memory_is_refused() {
+        let header = |pairs: u64| {
+            let mut b = b"GGUF".to_vec();
+            b.extend(3u32.to_le_bytes());
+            b.extend(0u64.to_le_bytes());
+            b.extend(pairs.to_le_bytes());
+            s(&mut b, "general.architecture");
+            b.extend(8u32.to_le_bytes());
+            s(&mut b, "toy");
+            b
+        };
+        // 80 long texts, and small numbers that take eight times the space in memory.
+        let mut texts = header(81);
+        let mut numbers = header(3001);
+        for i in 0..80 {
+            s(&mut texts, &format!("k{i}"));
+            texts.extend(8u32.to_le_bytes());
+            s(&mut texts, &"x".repeat(1 << 20));
+        }
+        for i in 0..3000 {
+            s(&mut numbers, &format!("k{i}"));
+            numbers.extend(9u32.to_le_bytes());
+            numbers.extend(0u32.to_le_bytes());
+            numbers.extend(4096u64.to_le_bytes());
+            numbers.extend([1; 4096]);
+        }
+        for b in [texts, numbers] {
+            let error = format!("{:#}", read(b).unwrap_err());
+            assert!(error.contains("too large"), "{error}");
         }
     }
 
