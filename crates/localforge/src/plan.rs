@@ -2,7 +2,6 @@
 
 use crate::gguf::Gguf;
 use anyhow::{Context, Result, ensure};
-use std::process::Command;
 
 const MIB: u64 = 1 << 20;
 /// Allowance for the server's compute buffers.
@@ -191,7 +190,7 @@ pub struct Gpu {
 
 /// The NVIDIA GPU with the most free memory, if there is one.
 pub fn gpu() -> Option<Gpu> {
-    let out = Command::new(crate::server::on_path("nvidia-smi")?)
+    let out = crate::process::command(crate::server::on_path("nvidia-smi")?)
         .args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"])
         .output()
         .ok()
@@ -217,6 +216,7 @@ pub fn gib(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     const GIB: u64 = 1 << 30;
 

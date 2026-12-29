@@ -1,6 +1,7 @@
 //! File and shell tools. File access is confined to the workspace. Commands are not
 //! sandboxed yet, so each one needs approval unless the user opts out.
 
+use crate::process;
 use anyhow::{Context, Result, bail, ensure};
 use localforge_memory::estimate_tokens;
 use localforge_memory::prefix::ToolSpec;
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -360,13 +361,13 @@ impl Tools {
             bail!("the user declined this command");
         }
         let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("powershell");
+            let mut c = process::command("powershell");
             // The policy only applies to this process. Without it, `npm` is blocked by default.
             c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]);
             c.arg(format!("{PS_BEFORE}\n{command}\n{PS_AFTER}"));
             c
         } else {
-            let mut c = Command::new("sh");
+            let mut c = process::command("sh");
             c.args(["-c", command]);
             c
         };
@@ -464,7 +465,7 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> Output {
 /// Stop a command and everything it started.
 pub fn stop_tree(child: &mut std::process::Child) {
     if cfg!(windows) {
-        let _ = Command::new("taskkill")
+        let _ = process::command("taskkill")
             .args(["/F", "/T", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -1,22 +1,13 @@
-mod agent;
-mod bench;
-mod code;
-mod gguf;
-mod llm;
-#[cfg(test)]
-mod more_tests;
-mod plan;
-mod server;
-mod tools;
-
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use llm::Client;
-use localforge_memory::embed::{Embedder, HashEmbedder};
+use localforge::data::{embedder, open_store, project_name};
+use localforge::llm::Client;
+use localforge::plan::{Plan, Shape, gib};
+use localforge::server::{Launch, Server};
+use localforge::show::{for_terminal, safe, safe_line, without_padding};
+use localforge::{agent, bench, code, gguf, notes, plan, server, tools};
 use localforge_memory::recall::RecallOptions;
-use localforge_memory::store::{AtomDraft, AtomKind, Scope, Store, Trust};
-use plan::{Plan, Shape, gib};
-use server::Server;
+use localforge_memory::store::AtomKind;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -147,62 +138,14 @@ impl ModelArgs {
             return Ok((Backend::Existing(client), self.ctx as usize));
         }
         let Some(model) = &self.gguf else { bail!("pass --gguf FILE or --url ADDRESS") };
-        let shape = Shape::from_gguf(&gguf::Gguf::open(model)?)?;
-        let plan = Plan::new(&shape, plan::gpu().map_or(0, |g| g.free), self.ctx);
-        let bin = server::find_binary(self.server_bin.as_deref())
-            .context("llama-server not found; install llama.cpp or pass --server-bin")?;
+        let launch = Launch::new(model, self.ctx, self.server_bin.as_deref())?;
+        let plan = &launch.plan;
         eprintln!(
             "starting llama-server: {}/{} layers on GPU, context {}",
             plan.gpu_layers.saturating_sub(1), plan.layers, plan.ctx
         );
-        let log = std::env::temp_dir().join(format!("localforge-server-{}.log", std::process::id()));
-        Ok((Backend::Own(Server::start(&bin, model, &plan, &log)?), plan.ctx as usize))
+        Ok((Backend::Own(launch.start()?), plan.ctx as usize))
     }
-}
-
-fn embedder() -> HashEmbedder {
-    HashEmbedder::new(256)
-}
-
-/// Where this user's notes live. Not in the project, because a cloned repository could
-/// bring its own database with notes that claim to be the user's.
-fn data_dir() -> Result<PathBuf> {
-    let var = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
-    let base = if cfg!(windows) {
-        var("LOCALAPPDATA")
-    } else {
-        var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share")))
-    };
-    Ok(base.context("no user data folder: set LOCALAPPDATA or HOME")?.join("localforge"))
-}
-
-fn open_store(root: &Path, e: &dyn Embedder) -> Result<Store> {
-    let id = localforge_memory::store::workspace_id(&root.canonicalize()?);
-    Ok(Store::open(&data_dir()?.join("projects").join(id).join("localforge.db"), e)?)
-}
-
-/// Untrusted text for the terminal, without anything that moves the cursor, hides text or
-/// reorders it.
-fn safe(s: &str) -> String {
-    s.replace("\r\n", "\n")
-        .chars()
-        .map(|c| match c {
-            '\n' | '\t' => c,
-            c if c.is_control() => '\u{fffd}',
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
-            c => c,
-        })
-        .collect()
-}
-
-/// The same on a single line of limited length.
-fn safe_line(s: &str) -> String {
-    let s = safe(s).replace(['\n', '\t'], " ");
-    if s.chars().count() <= 300 { s } else { s.chars().take(300).chain("...".chars()).collect() }
-}
-
-fn project_name(root: &Path) -> String {
-    root.file_name().map_or("root".into(), |n| n.to_string_lossy().into_owned())
 }
 
 fn main() -> std::process::ExitCode {
@@ -329,20 +272,8 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
                 Kind::Rule => AtomKind::Rule,
                 Kind::Trap => AtomKind::Trap,
             };
-            let draft = AtomDraft {
-                scope: Scope::Project(project),
-                kind,
-                content,
-                trust: Trust::UserAuthored,
-                anchors: vec![],
-                source_session: None,
-                source_turns: vec![],
-            };
-            let id = store.record(&draft, &embedder)?;
-            // The agent may have saved the same note, tied to files that changed since.
-            store.refresh_anchors(&id, &root)?;
-            let lost = store.atom(&id)?.content.contains("[REDACTED]");
-            println!("saved {id}{}", if lost { ", but parts that looked like secrets were removed" } else { "" });
+            let note = notes::add(&mut store, &project, &root, kind, &content, &embedder)?;
+            println!("saved {}{}", note.id, if note.redacted { ", but parts that looked like secrets were removed" } else { "" });
         }
         MemoryCmd::Recall { query } => {
             let scopes = store.scopes_for(&project)?;
@@ -356,40 +287,14 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Escaped lines, with long runs of one character and repeated lines written as a number.
-/// As padding they could push the part that matters off the screen.
-fn without_padding<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut groups: Vec<(&str, usize)> = vec![];
-    for line in lines {
-        match groups.last_mut() {
-            Some((last, n)) if *last == line => *n += 1,
-            _ => groups.push((line, 1)),
-        }
-    }
-    let short = |(line, n): (&str, usize)| {
-        let mut out = String::new();
-        for run in line.chars().collect::<Vec<_>>().chunk_by(|a, b| a == b) {
-            // Rust escapes a mark that stands first, but Hindi or Thai cannot be read without
-            // theirs. Variation selectors are invisible, so only the common one for emoji stays.
-            let c = match run[0] {
-                c @ ('\u{fe00}'..='\u{fe0e}' | '\u{e0100}'..='\u{e01ef}') => c.escape_debug().to_string(),
-                c => format!("x{c}").escape_debug().skip(1).collect(),
-            };
-            out += &if run.len() > 40 { format!("[{} times '{c}']", run.len()) } else { c.repeat(run.len()) };
-        }
-        if n > 1 { format!("{out} [{n} times]") } else { out }
-    };
-    groups.into_iter().map(short).collect()
-}
-
 /// What to show before asking. A long text scrolls its start off the screen, so the start
 /// and the length are repeated right above the question.
 fn question(ask: &tools::Ask) -> String {
     let (what, text, n) = match ask {
-        tools::Ask::Command(c) => ("run this command?".to_owned(), without_padding(c.split('\n')).join("\\n"), c.chars().count()),
+        tools::Ask::Command(c) => ("run this command?".to_owned(), without_padding(c.split('\n'), for_terminal).0.join("\\n"), c.chars().count()),
         tools::Ask::Edit { path, text } => {
             let what = format!("change {}? Other programs act on it by themselves.", safe_line(path));
-            (what, without_padding(text.lines()).join("\n  "), text.chars().count())
+            (what, without_padding(text.lines(), for_terminal).0.join("\n  "), text.chars().count())
         }
     };
     let again = if n > 300 {
@@ -461,11 +366,5 @@ mod tests {
         for hidden in ["\u{fe01}", "\u{e0101}", "\u{200b}", "\u{202e}"] {
             assert!(!edit(&format!("a{hidden}")).contains(hidden), "{hidden:?}");
         }
-    }
-
-    #[test]
-    fn terminal_text_keeps_lines_but_no_controls() {
-        assert_eq!(safe("a\r\nb\tc\u{1b}[8m\u{202e}d\r"), "a\nb\tc\u{fffd}[8m\u{fffd}d\u{fffd}");
-        assert_eq!(safe_line("a\nrun this command?").lines().count(), 1);
     }
 }

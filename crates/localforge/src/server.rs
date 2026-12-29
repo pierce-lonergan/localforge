@@ -1,12 +1,14 @@
 //! Starts llama-server on a private port and stops it again.
 
+use crate::gguf::Gguf;
 use crate::llm::Client;
-use crate::plan::Plan;
+use crate::plan::{self, Plan, Shape};
+use crate::process;
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 /// Big models on slow or external drives take minutes to load. A server that fails is
@@ -20,7 +22,7 @@ pub const GUARD: &str = "__guard-server";
 /// however LocalForge ends, including when it is killed, so no server is left behind.
 pub fn guard(command: &[std::ffi::OsString]) -> Result<()> {
     let (bin, args) = command.split_first().context("missing server program")?;
-    let mut server = Command::new(bin).args(args).stdin(Stdio::null()).spawn()?;
+    let mut server = process::command(bin).args(args).stdin(Stdio::null()).spawn()?;
     let (tx, closed) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
@@ -43,12 +45,26 @@ pub struct Server {
     pub client: Client,
 }
 
-impl Server {
-    pub fn start(bin: &Path, model: &Path, plan: &Plan, log: &Path) -> Result<Self> {
+/// What is needed to serve a model.
+pub struct Launch {
+    pub bin: PathBuf,
+    pub model: PathBuf,
+    pub plan: Plan,
+}
+
+impl Launch {
+    /// Plan for the memory that is free now, and look for llama-server unless it is given.
+    pub fn new(model: &Path, ctx: u64, bin: Option<&Path>) -> Result<Self> {
+        let plan = Plan::new(&Shape::from_gguf(&Gguf::open(model)?)?, plan::gpu().map_or(0, |g| g.free), ctx);
+        let bin = find_binary(bin).context("llama-server not found; install llama.cpp or pass --server-bin")?;
+        Ok(Self { bin, model: model.to_owned(), plan })
+    }
+
+    /// Start the server and wait until the model is loaded.
+    pub fn start(&self) -> Result<Server> {
+        let Self { bin, model, plan } = self;
         ensure!(model.is_file(), "model file not found: {}", model.display());
-        if let Some(dir) = log.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        let log = &std::env::temp_dir().join(format!("localforge-server-{}.log", std::process::id()));
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut key = [0u8; 24];
         getrandom::fill(&mut key).map_err(|e| anyhow::anyhow!("no random source: {e}"))?;
@@ -56,7 +72,7 @@ impl Server {
 
         let out = File::create(log)?;
         // A second copy of this program watches the server, see `guard`.
-        let mut cmd = Command::new(std::env::current_exe()?);
+        let mut cmd = process::command(std::env::current_exe()?);
         cmd.arg(GUARD)
             .arg(bin)
             .arg("-m")
@@ -78,11 +94,13 @@ impl Server {
         }
         let child = cmd.spawn().with_context(|| format!("cannot start {}", bin.display()))?;
         let client = Client::new(&format!("http://127.0.0.1:{port}"), Some(key), false)?;
-        let mut server = Self { child, client };
+        let mut server = Server { child, client };
         server.wait_ready(LOAD_LIMIT, log)?;
         Ok(server)
     }
+}
 
+impl Server {
     fn wait_ready(&mut self, limit: Duration, log: &Path) -> Result<()> {
         let start = Instant::now();
         let mut next_note = Duration::from_secs(20);
@@ -154,6 +172,7 @@ fn cuda_backend(bin: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     /// A stand-in for a llama-server that lost its port and has not exited yet, while
     /// another program answers there.

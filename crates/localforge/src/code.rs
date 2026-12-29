@@ -184,9 +184,9 @@ fn cap(lines: Vec<String>) -> String {
 /// Index a workspace from the command line.
 pub fn index(workspace: &Path) -> Result<()> {
     let root = workspace.canonicalize().context("workspace not found")?;
-    let mut store = crate::open_store(&root, &crate::embedder())?;
+    let mut store = crate::data::open_store(&root, &crate::data::embedder())?;
     let start = Instant::now();
-    let r = store.index_workspace(&crate::project_name(&root), &root)?;
+    let r = store.index_workspace(&crate::data::project_name(&root), &root)?;
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     println!("files:    {} ({} updated, {} removed, {} skipped, {} with syntax errors)", r.files, r.updated, r.removed, r.skipped.len(), r.partial);
     for path in &r.skipped {
