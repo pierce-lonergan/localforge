@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-localforge-memory = { path = "../localforge-memory", version = "0.1.0" }
+localforge-memory = { path = "../localforge-memory", version = "0.1.1" }
 anyhow.workspace = true
 clap.workspace = true
 getrandom.workspace = true
