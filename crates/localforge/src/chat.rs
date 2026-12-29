@@ -138,7 +138,7 @@ fn reply<'a>(t: &'a Turn, next: Option<&Turn>) -> (&'a str, Vec<Value>) {
     (if t.content == NO_REPLY { "" } else { &t.content }, vec![])
 }
 
-/// The user's messages and the model's answers, taking turns.
+/// The user's messages and the model's answers, taking turns. The next one is the user's.
 fn talk(turns: &[Turn]) -> Vec<Message> {
     let mut out: Vec<Message> = Vec::new();
     for (i, t) in turns.iter().enumerate() {
@@ -160,6 +160,9 @@ fn talk(turns: &[Turn]) -> Vec<Message> {
             }
             out.push(Message::new(t.turn_id, Role::Assistant, text));
         }
+    }
+    if out.last().is_some_and(|m| m.role == Role::User) {
+        out.push(Message::new(0, Role::Assistant, NO_REPLY));
     }
     out
 }

@@ -1506,6 +1506,27 @@ mod app_tests {
     }
 
     #[test]
+    fn a_long_chat_goes_on_after_a_message_without_an_answer() {
+        let mut app = App::new();
+        app.n_ctx = 8192;
+        app.chat = Conversation::new("s", app.dir.path(), app.n_ctx);
+        let mut answer = says("yes");
+        answer["usage"] = json!(null);
+        let words = |n| "with many words in it ".repeat(n);
+        let mut cleaned = false;
+        for _ in 0..4 {
+            let (client, reqs) = fake_server(vec![answer.clone()]);
+            let (out, events) = app.send(&client, &words(110), |_, _| {});
+            out.unwrap();
+            App::check_history(&reqs.lock().unwrap()[0]["messages"]);
+            cleaned |= items(&events).iter().any(|i| matches!(i, Item::Notice { .. }));
+            app.stop.set();
+            assert!(app.send(&client, &words(210), |_, _| {}).0.is_err());
+        }
+        assert!(cleaned, "the test needs a chat that is cut back");
+    }
+
+    #[test]
     fn a_call_with_a_secret_is_still_shown_as_a_call() {
         let mut app = App::new();
         let args = json!({"path": "c.json", "search": "", "replace": "x", "password": "correcthorsebattery"});
