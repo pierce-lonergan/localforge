@@ -88,14 +88,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           setup="LocalForge_${VERSION}_x64-setup.exe"
-          # What is new is the message of the tag.
+          # What is new is the message of the tag. A signed tag has its signature in there too.
           tag=$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq '.object | select(.type == "tag").sha')
-          if [ -n "$tag" ]; then gh api "repos/$GH_REPO/git/tags/$tag" --jq .message > notes.md; else : > notes.md; fi
+          : > notes.md
+          if [ -n "$tag" ]; then
+            gh api "repos/$GH_REPO/git/tags/$tag" --jq .message | sed '/^-----BEGIN [A-Z ]*-----$/,$d' > notes.md
+          fi
           jq -n --arg version "$VERSION" --rawfile notes notes.md --rawfile signature "$setup.sig" \
             --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg url "$GITHUB_SERVER_URL/$GH_REPO/releases/download/$GITHUB_REF_NAME/$setup" \
             '{version: $version, notes: $notes, pub_date: $date, platforms: {"windows-x86_64": {signature: $signature, url: $url}}}' \
             > latest.json
-          # A draft first, so that nobody finds a release without its files.
-          gh release create "$GITHUB_REF_NAME" "$setup" latest.json --verify-tag --draft --title "LocalForge $VERSION" --notes-file notes.md
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          # This keeps it a draft until its files are there, and then publishes that same draft.
+          # "gh release edit" could pick another one, left behind by a run that broke off.
+          gh release create "$GITHUB_REF_NAME" "$setup" latest.json --verify-tag --latest --title "LocalForge $VERSION" --notes-file notes.md
