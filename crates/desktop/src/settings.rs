@@ -97,6 +97,9 @@ impl Settings {
 
     /// Bring numbers into range and put the open project at the top of the recent ones.
     pub fn tidy(mut self) -> Self {
+        // "Copy as path" in Windows puts quotes around it.
+        let unquoted = |p: &Path| p.to_str().and_then(|s| Some(PathBuf::from(s.trim().strip_prefix('"')?.strip_suffix('"')?)));
+        self.server = self.server.map(|p| unquoted(&p).unwrap_or(p));
         self.ctx = self.ctx.clamp(MIN_CTX, MAX_CTX);
         self.temperature = if self.temperature.is_finite() { self.temperature.clamp(0.0, 2.0) } else { 0.2 };
         let mut recent: Vec<PathBuf> = Vec::new();
@@ -204,6 +207,9 @@ mod tests {
         assert_eq!((s.ctx, s.temperature, s.recent.len()), (MIN_CTX, 2.0, MAX_RECENT));
         assert_eq!(s.recent[..3], [dir.join("7"), dir.clone(), dir.join("0")]);
         assert_eq!(s.clone().tidy(), s);
+        let server = |path: &str| Settings { server: Some(path.into()), ..Settings::default() }.tidy().server.unwrap();
+        assert_eq!(server(" \"C:\\a b\\llama-server.exe\" "), Path::new("C:\\a b\\llama-server.exe"));
+        assert_eq!(server("/opt/llama-server"), Path::new("/opt/llama-server"));
     }
 
     #[test]
