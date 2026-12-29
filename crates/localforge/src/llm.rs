@@ -290,7 +290,9 @@ impl Parts {
             on_piece(Piece::Text(s));
         }
         let calls = choice["delta"]["tool_calls"].as_array();
-        if text("reasoning_content").is_some() || calls.is_some_and(|c| !c.is_empty()) {
+        // llama.cpp uses the first name, Ollama and newer versions of vLLM the second.
+        let thinks = text("reasoning_content").or(text("reasoning")).is_some();
+        if thinks || calls.is_some_and(|c| !c.is_empty()) {
             on_piece(Piece::Hidden);
         }
         calls.into_iter().flatten().try_for_each(|c| self.add_call(c))
@@ -462,6 +464,7 @@ mod tests {
             ": a comment\r\n\r\nevent: message\n".into(),
             event(json!({"role": "assistant", "content": null})),
             event(json!({"reasoning_content": "hm"})),
+            event(json!({"reasoning": "hm"})),
             event(json!({"content": "I will "})),
             event(json!({"content": "l\u{f6}ok"})).replace('\n', "\r\n"),
             call(json!({"index": 0, "id": "a", "type": "function", "function": {"name": "read_file", "arguments": "{\"pa"}})),
@@ -474,7 +477,7 @@ mod tests {
         .concat();
         let (reply, seen) = stream(&body);
         let r = reply.unwrap();
-        assert_eq!(seen, [None, Some("I will ".into()), Some("l\u{f6}ok".into()), None, None, None]);
+        assert_eq!(seen, [None, None, Some("I will ".into()), Some("l\u{f6}ok".into()), None, None, None]);
         assert_eq!((r.content.as_str(), r.calls.len(), r.truncated), ("I will l\u{f6}ok", 2, false));
         assert_eq!((r.calls[0].args.as_ref().unwrap(), r.calls[1].name.as_str()), (&json!({"path": "x"}), "search"));
         assert_eq!(r.raw_calls.unwrap()[0], json!({"id": "a", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"x\"}"}}));
