@@ -30,7 +30,7 @@ fn main() {
             let mut inner = Command::new(std::env::current_exe().unwrap());
             inner.arg(INNER).arg(dir.path()).envs(["LOCALAPPDATA", "XDG_DATA_HOME", "HOME"].map(|k| (k, dir.path())));
             let ok = inner.status().unwrap().success();
-            println!("test result: {}", if ok { "ok. 5 passed; 0 failed" } else { "FAILED" });
+            println!("test result: {}", if ok { "ok. 7 passed; 0 failed" } else { "FAILED" });
             std::process::exit(i32::from(!ok));
         }
     }
@@ -38,10 +38,12 @@ fn main() {
 
 fn all(dir: &Path) {
     type Test = fn(&Path);
-    let tests: [(&str, Test); 5] = [
+    let tests: [(&str, Test); 7] = [
         ("a command runs after a yes and not after a no", a_command_runs_after_a_yes_and_not_after_a_no),
         ("a stop ends a run that waits for an answer", a_stop_ends_a_run_that_waits_for_an_answer),
         ("one model server serves until the settings change", one_model_server_serves_until_the_settings_change),
+        ("a new model waits for the end of the run", a_new_model_waits_for_the_end_of_the_run),
+        ("a page that is loaded again gets the open question", a_page_that_is_loaded_again_gets_the_open_question),
         ("a failed start leaves the chat usable", a_failed_start_leaves_the_chat_usable),
         ("strange values from the interface are refused", strange_values_from_the_interface_are_refused),
     ];
@@ -151,6 +153,9 @@ fn stand_in(args: &[std::ffi::OsString]) {
         std::process::exit(0);
     });
     let (port, key) = (after("--port"), std::env::var("LLAMA_API_KEY").unwrap());
+    if after("-m").ends_with("slow.gguf") {
+        std::thread::sleep(Duration::from_secs(60));
+    }
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
     let ports = Path::new(&after("-m")).with_file_name("ports");
     let mut ports = std::fs::OpenOptions::new().create(true).append(true).open(ports).unwrap();
@@ -163,6 +168,8 @@ fn stand_in(args: &[std::ffi::OsString]) {
             reply(&s, 401, &json!({}));
         } else if r.body["messages"].is_null() {
             reply(&s, 400, &json!({}));
+        } else if r.body.to_string().contains("Ask me something") && !r.body.to_string().contains("tool_call_id") {
+            reply(&s, 200, &runs("echo x > yes.txt"));
         } else {
             reply(&s, 200, &says(&format!("{} messages at {port}", r.body["messages"].as_array().unwrap().len())));
         }
@@ -287,6 +294,56 @@ fn one_model_server_serves_until_the_settings_change(dir: &Path) {
     assert!(goes_down(&ports()[2]), "a model server is left running");
 }
 
+fn a_new_model_waits_for_the_end_of_the_run(dir: &Path) {
+    let ports = || -> Vec<String> { std::fs::read_to_string(dir.join("ports")).unwrap().lines().map(str::to_owned).collect() };
+    let app = App::new(dir, Some(Model::File { file: tiny_model(dir.join("m.gguf")) }));
+    let chat = app.send(None, "Ask me something");
+    let ask = app.until("ask").pop().unwrap();
+    // The interface offers this for the next request while this one still runs.
+    let other = Some(Model::File { file: tiny_model(dir.join("other.gguf")) });
+    app.core.save_settings(Settings { model: other, ..app.core.settings() }).unwrap();
+    assert!(is_up(&ports()[0]), "the model server of the run was stopped");
+    app.core.answer(ask["ask"].as_u64().unwrap(), true);
+    app.until("done");
+    assert!(app.project.join("yes.txt").exists() && goes_down(&ports()[0]));
+    app.send(Some(&chat), "Hello");
+    app.until("done");
+    assert_eq!(ports().len(), 2);
+    app.core.close();
+}
+
+fn a_page_that_is_loaded_again_gets_the_open_question(dir: &Path) {
+    let app = App::new(dir, Some(scripted(vec![runs("echo x > yes.txt"), says("Done.")])));
+    app.core.tell_again();
+    let chat = app.send(None, "Make a file\nplease");
+    let ask = app.until("ask").pop().unwrap();
+    app.core.tell_again();
+    let mut seen = app.until("ask");
+    let again = seen.pop().unwrap();
+    assert_eq!((&again["ask"], &again["text"], &again["chat"]), (&ask["ask"], &ask["text"], &json!(chat)));
+    assert_eq!(again["project"], json!(app.project));
+    assert_eq!((seen.len(), &seen[0]["state"]), (1, &json!("waiting")), "{seen:#?}");
+    app.core.answer(ask["ask"].as_u64().unwrap(), true);
+    app.until("answered");
+    app.core.tell_again();
+    // An answered question does not come back, and after the run there is nothing to tell.
+    assert!(app.until("done").iter().all(|e| e["type"] != "ask"));
+    app.core.tell_again();
+    assert!(app.events.recv_timeout(Duration::from_millis(200)).is_err());
+
+    // A new chat can be opened while its model is loading. The ledger does not know it yet.
+    let file = tiny_model(dir.join("slow.gguf"));
+    app.core.save_settings(Settings { model: Some(Model::File { file }), ..app.core.settings() }).unwrap();
+    let chat = app.send(None, "Load it\nplease");
+    app.until("status");
+    let shown = app.core.chat(&app.project, &chat).unwrap();
+    assert_eq!((shown.title.as_str(), shown.items.len()), ("Load it", 0));
+    assert!(app.core.chat(&app.project, "1-2").is_err());
+    app.core.stop(&chat);
+    app.until("stopped");
+    assert!(app.core.chat(&app.project, &chat).is_err());
+}
+
 fn a_failed_start_leaves_the_chat_usable(dir: &Path) {
     let app = App::new(dir, None);
     assert!(app.core.send(&app.project, None, "Hello".into()).unwrap_err().to_string().contains("choose a model"));
@@ -297,7 +354,8 @@ fn a_failed_start_leaves_the_chat_usable(dir: &Path) {
     app.core.save_settings(settings.clone()).unwrap();
     let chat = app.send(None, "Hello");
     let error = app.until("error").pop().unwrap();
-    assert!(error["text"].as_str().unwrap().contains("stopped early"), "{error}");
+    let text = error["text"].as_str().unwrap();
+    assert!(text.starts_with("Llama-server stopped early") && text.ends_with('.') && !text.contains('\n'), "{error}");
     settings.server = std::env::current_exe().ok();
     app.core.save_settings(settings).unwrap();
     assert_eq!(app.send(Some(&chat), "Hello"), chat);

@@ -49,9 +49,21 @@ pub struct Core {
 /// One run at a time in the whole app.
 #[derive(Default)]
 struct Slot {
-    run: Option<(String, Stop)>,
+    run: Option<Run>,
     /// The app is about to end, so no new run may start.
     closing: bool,
+}
+
+struct Run {
+    chat: String,
+    /// The folder as the interface knows it, and its real path.
+    project: PathBuf,
+    root: PathBuf,
+    text: String,
+    stop: Stop,
+    /// The latest status and the open question, for a page that is loaded again.
+    status: Option<Value>,
+    ask: Option<Value>,
 }
 
 struct Kept {
@@ -148,9 +160,15 @@ impl Core {
 
     /// Stop a server that no longer fits the settings. One in use is dealt with after its run.
     fn drop_old_server(&self, settings: &Settings) {
+        let slot = lock(&self.run);
+        let old = if slot.run.is_none() { self.take_old_server(settings) } else { None };
         // Stopping takes a moment, so not while the lock is held.
-        let old = lock(&self.server).take_if(|kept| Some(&kept.launch) != LaunchKey::new(settings).as_ref());
+        drop(slot);
         drop(old);
+    }
+
+    fn take_old_server(&self, settings: &Settings) -> Option<Kept> {
+        lock(&self.server).take_if(|kept| Some(&kept.launch) != LaunchKey::new(settings).as_ref())
     }
 
     pub fn plan(&self, path: &Path, ctx: u64) -> Result<ModelPlan> {
@@ -184,7 +202,12 @@ impl Core {
 
     pub fn chat(&self, project: &Path, id: &str) -> Result<Shown> {
         check_id(id)?;
-        chat::load(&store(&settings::project_dir(project)?)?, id)
+        let root = settings::project_dir(project)?;
+        let shown = chat::load(&store(&root)?, id);
+        // While the model is loading, the ledger does not know a new chat yet.
+        let slot = lock(&self.run);
+        let run = slot.run.as_ref().filter(|r| r.chat == id && r.root == root);
+        shown.or_else(|e| run.map(|r| Shown { id: id.to_owned(), title: chat::title(&r.text), items: vec![] }).ok_or(e))
     }
 
     pub fn notes(&self, project: &Path, query: Option<&str>) -> Result<Vec<Note>> {
@@ -218,18 +241,23 @@ impl Core {
             let mut slot = lock(&self.run);
             ensure!(!slot.closing, "LocalForge is closing");
             ensure!(slot.run.is_none(), "LocalForge is still working. Wait until it is done, or stop it first");
-            slot.run = Some((id.clone(), stop.clone()));
+            slot.run = Some(Run {
+                chat: id.clone(), project: project.to_owned(), root: root.clone(), text: text.clone(), stop: stop.clone(),
+                status: None, ask: None,
+            });
         }
-        let (this, chat) = (self.clone(), id.clone());
+        let (this, chat, project) = (self.clone(), id.clone(), project.to_owned());
         let run = move || {
-            let work = || this.work(&root, &chat, &text, &stop, &settings);
+            let work = || this.work(&project, &root, &chat, &text, &stop, &settings);
             let result = catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(anyhow!("something went wrong inside LocalForge")));
-            this.drop_old_server(&this.settings());
             // The interface may send the next message as soon as it hears about the end.
-            lock(&this.run).run = None;
-            this.ended.notify_all();
+            this.end_run();
             this.emit(Event::status(State::Idle).for_chat(&chat));
-            this.emit(Event::ending(&result).for_chat(&chat));
+            let mut end = Event::ending(&result);
+            if let Event::Error { text, .. } = &mut end {
+                *text = crate::as_sentence(text);
+            }
+            this.emit(end.for_chat(&chat));
         };
         if let Err(e) = std::thread::Builder::new().name("run".into()).spawn(run) {
             lock(&self.run).run = None;
@@ -238,12 +266,55 @@ impl Core {
         Ok(id)
     }
 
-    fn work(self: &Arc<Self>, root: &Path, id: &str, text: &str, stop: &Stop, settings: &Settings) -> Result<Outcome> {
+    /// Make room for the next run. The model may have been changed during this one, and the
+    /// old server has to be gone before a new one is planned.
+    fn end_run(&self) {
+        loop {
+            let mut slot = lock(&self.run);
+            let old = self.take_old_server(&self.settings());
+            if old.is_none() {
+                slot.run = None;
+                break;
+            }
+            drop(slot);
+            drop(old);
+        }
+        self.ended.notify_all();
+    }
+
+    /// Pass on an event of the run, and keep what a page that is loaded again has to know.
+    fn tell(&self, chat: &str, event: &Event) {
+        let v = event.for_chat(chat);
+        if let Some(run) = &mut lock(&self.run).run {
+            match event {
+                Event::Status { .. } => run.status = Some(v.clone()),
+                Event::Ask { .. } => run.ask = Some(v.clone()),
+                Event::Answered { .. } => run.ask = None,
+                _ => {}
+            }
+        }
+        self.emit(v);
+    }
+
+    /// Tell a page that was just loaded what is going on. Without this, nobody could answer a
+    /// question that the page before it was asked, and the run would wait for ever.
+    pub fn tell_again(&self) {
+        let events = lock(&self.run).run.as_ref().map(|r| (r.project.to_string_lossy().into_owned(), [r.status.clone(), r.ask.clone()]));
+        let Some((project, events)) = events else { return };
+        for mut e in events.into_iter().flatten() {
+            e["project"] = project.as_str().into();
+            self.emit(e);
+        }
+    }
+
+    fn work(self: &Arc<Self>, project: &Path, root: &Path, id: &str, text: &str, stop: &Stop, settings: &Settings) -> Result<Outcome> {
         let events = || {
             let (this, id) = (self.clone(), id.to_owned());
-            move |e: Event| this.emit(e.for_chat(&id))
+            move |e: Event| this.tell(&id, &e)
         };
-        let mut tools = Tools::new(root, self.approvals.approver(stop.clone(), events()))?;
+        // Commands start in the folder as the user knows it. For a network drive the real path
+        // has no letter, and `cmd` would go to the Windows folder instead.
+        let mut tools = Tools::new(project, self.approvals.approver(stop.clone(), events()))?;
         tools.stop = stop.clone();
         let mut store = store(root)?;
         let connection = self.connect(settings, stop, &mut events())?;
@@ -313,7 +384,7 @@ impl Core {
 
     /// Stop the run of this chat, if there is one.
     pub fn stop(&self, chat: &str) {
-        let stop = lock(&self.run).run.as_ref().filter(|(id, _)| id == chat).map(|(_, stop)| stop.clone());
+        let stop = lock(&self.run).run.as_ref().filter(|r| r.chat == chat).map(|r| r.stop.clone());
         if let Some(stop) = stop {
             stop.set();
         }
@@ -347,8 +418,8 @@ impl Core {
     pub fn close(&self) {
         let mut slot = lock(&self.run);
         slot.closing = true;
-        if let Some((_, stop)) = &slot.run {
-            stop.set();
+        if let Some(run) = &slot.run {
+            run.stop.set();
         }
         let start = Instant::now();
         while slot.run.is_some() && start.elapsed() < CLOSE_LIMIT {

@@ -207,8 +207,8 @@ pub fn list(store: &Store) -> Result<Vec<Entry>> {
     Ok(store.sessions()?.into_iter().map(entry).collect())
 }
 
-/// The first line of the first message.
-fn title(text: &str) -> String {
+/// The title of a chat that starts with this message: its first line.
+pub fn title(text: &str) -> String {
     const MAX: usize = 80;
     let text = text.rsplit_once(NOTES).map_or(text, |(text, _)| text);
     let line = safe_line(text.lines().find(|l| !l.trim().is_empty()).unwrap_or("Untitled").trim());

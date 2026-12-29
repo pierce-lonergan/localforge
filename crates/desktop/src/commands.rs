@@ -50,8 +50,11 @@ fn app_info(app: AppHandle) -> AppInfo {
     AppInfo { version: app.package_info().version.to_string(), platform: std::env::consts::OS }
 }
 
+/// The page asks for them when it starts and already listens, so it hears about a run that
+/// began before it was loaded.
 #[tauri::command]
 fn get_settings(core: State<Arc<Core>>) -> Settings {
+    core.tell_again();
     core.settings()
 }
 
