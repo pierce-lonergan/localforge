@@ -700,13 +700,13 @@ pub(crate) mod tests {
         let link = dir.path().join(".localforge");
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(out.path(), &link).unwrap();
+            std::os::unix::fs::symlink(out.path(), link).unwrap();
             std::os::unix::fs::symlink(out.path().join("MEMORY.md"), dir.path().join("AGENTS.md")).unwrap();
         }
         #[cfg(windows)]
         {
             // Unlike a file link, a junction needs no special privilege.
-            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(out.path()).output().unwrap();
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(out.path()).output().unwrap();
             assert!(made.status.success());
         }
         assert!(!build_prefix(dir.path()).system.contains("OUTSIDE"));

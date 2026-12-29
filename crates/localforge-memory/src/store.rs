@@ -691,9 +691,9 @@ mod tests {
         std::fs::write(out.path().join("secret.txt"), "x").unwrap();
         let link = dir.path().join("link");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(out.path(), &link).unwrap();
+        std::os::unix::fs::symlink(out.path(), link).unwrap();
         #[cfg(windows)]
-        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(out.path()).output().unwrap().status.success());
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(out.path()).output().unwrap().status.success());
         assert!(Anchor::capture(dir.path(), "link/secret.txt").is_err());
     }
 

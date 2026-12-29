@@ -269,7 +269,7 @@ mod tests {
         });
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "llm::tests::a_proxy_setting_is_ignored_for_this_machine"])
-            .env("LOCALFORGE_TEST_URL", &url)
+            .env("LOCALFORGE_TEST_URL", url)
             .env("ALL_PROXY", "http://127.0.0.1:9")
             .env_remove("NO_PROXY")
             .env_remove("no_proxy")
