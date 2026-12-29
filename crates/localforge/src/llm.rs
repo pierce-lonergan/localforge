@@ -206,6 +206,10 @@ fn read_stream(body: impl Read, on_piece: &mut dyn FnMut(Piece)) -> Result<Reply
             break;
         }
         let text = String::from_utf8_lossy(&line);
+        // llama.cpp before October 2025 reports an error in a field of its own.
+        if let Some(e) = text.strip_prefix("error:").map(str::trim) {
+            bail!(late_error(&serde_json::from_str(e).unwrap_or_else(|_| json!(e))));
+        }
         match text.strip_prefix("data:").map(str::trim) {
             None | Some("") => {}
             Some("[DONE]") => break,
@@ -213,6 +217,13 @@ fn read_stream(body: impl Read, on_piece: &mut dyn FnMut(Piece)) -> Result<Reply
         }
     }
     parse_reply(&parts.whole())
+}
+
+/// An error in the middle of a stream. It is too late for a status line, so the server puts
+/// the status in the text.
+fn late_error(e: &Value) -> ServerError {
+    let status = e["code"].as_u64().and_then(|c| u16::try_from(c).ok()).filter(|c| (400..600).contains(c));
+    ServerError { status: status.unwrap_or(500), body: e.to_string().chars().take(600).collect() }
 }
 
 /// A streamed reply that is being put together.
@@ -254,9 +265,7 @@ impl CallParts {
 impl Parts {
     fn add(&mut self, v: &Value, on_piece: &mut dyn FnMut(Piece)) -> Result<()> {
         if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
-            // Too late for a status line, so the server puts the status in the text.
-            let status = e["code"].as_u64().and_then(|c| u16::try_from(c).ok()).filter(|c| (400..600).contains(c));
-            bail!(ServerError { status: status.unwrap_or(500), body: e.to_string().chars().take(600).collect() });
+            bail!(late_error(e));
         }
         // The counts come in the last parts, which may have no choices.
         let choice = &v["choices"][0];
@@ -527,6 +536,11 @@ mod tests {
         assert_eq!(failed(json!({"code": 500, "message": "cannot parse"})), (500, false));
         assert_eq!(failed(json!({"code": 400, "type": "exceed_context_size_error"})), (400, true));
         assert_eq!(failed(json!("odd")), (500, false));
+        // The form of llama.cpp before October 2025.
+        let old = |rest: &str| stream(&format!("{text}error: {rest}\n\n")).0.unwrap_err();
+        let err = old("{\"code\": 400, \"type\": \"exceed_context_size_error\"}");
+        assert!(err.downcast_ref::<ServerError>().unwrap().is_too_long(), "{err:#}");
+        assert_eq!(old("odd").downcast_ref::<ServerError>().unwrap().status, 500);
     }
 
     #[test]
