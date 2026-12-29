@@ -67,7 +67,7 @@ export async function openChat(id) {
   let c = id ? app.open.get(id) : app.pending;
   if (!c || c.partial) {
     try {
-      const { project } = app.settings;
+      const project = c?.project ?? app.settings.project; // a run can go on in another folder
       const got = await call("load_chat", { project, chat: id });
       c = app.open.get(id) ?? newChat(project);
       // Events can arrive while the chat is being read. What they brought is newer.

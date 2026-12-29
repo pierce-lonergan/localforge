@@ -501,7 +501,7 @@ function chatOf(e) {
   // The first events of a new chat can be faster than the answer to `send`.
   if (app.pending && !app.chats.some((x) => x.id === e.chat)) { const c = app.pending; adopt(c, e.chat); return c; }
   // A run that began before this window was loaded. Its start is fetched when the chat is opened.
-  const c = { ...newChat(), id: e.chat, title: app.chats.find((x) => x.id === e.chat)?.title ?? "", partial: true, began: Date.now() };
+  const c = { ...newChat(e.project), id: e.chat, title: app.chats.find((x) => x.id === e.chat)?.title ?? "", partial: true, began: Date.now() };
   app.open.set(e.chat, c);
   return c;
 }
