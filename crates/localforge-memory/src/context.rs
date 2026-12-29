@@ -365,8 +365,11 @@ fn short_calls(m: &Message, min_tokens: usize) -> Option<(Value, String)> {
     Some((calls, text))
 }
 
+/// What a message is about. A call has no tool or target, so its turn stands for it. Text
+/// restored from a call has to name that turn as its target.
 fn key(m: &Message) -> (String, String) {
-    (m.tool.clone().unwrap_or_default(), m.target.clone().unwrap_or_default())
+    let own = m.tool.is_none().then(|| format!("turn {}", m.turn));
+    (m.tool.clone().unwrap_or_default(), m.target.clone().or(own).unwrap_or_default())
 }
 
 fn message_tokens(m: &Message) -> usize {

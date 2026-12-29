@@ -259,7 +259,9 @@ impl Agent<'_> {
                 if call.name == "restore_turn" && !is_error {
                     let turn = call.args.as_ref().ok().and_then(|a| a["turn"].as_i64()).unwrap_or(0);
                     let t = self.store.turn(&self.session, turn)?;
-                    (m.tool, m.target) = (t.tool, t.target);
+                    // A call has no tool or target, so its turn stands for it.
+                    let own = t.tool.is_none().then(|| format!("turn {turn}"));
+                    (m.tool, m.target) = (t.tool, t.target.or(own));
                 }
                 m.is_error = is_error;
                 m.tool_call_id = Some(call.id.clone());
@@ -919,6 +921,25 @@ mod long_session_tests {
         });
         let restores = sent.last().unwrap().iter().filter(|m| m["tool_calls"].to_string().contains("restore_turn")).count();
         assert!(restores == 2, "{restores} restores");
+    }
+
+    #[test]
+    fn calls_restored_twice_are_kept_as_well() {
+        let (dir, mut store) = setup(60, 4600);
+        let code = |i: usize| format!("fn own{i}() {{}}\n").repeat(200);
+        let (_, sent) = scripted(dir.path(), &mut store, 16_384, 1.0, move |n, m| {
+            if n < 2 {
+                return Some(("edit_file", json!({"path": format!("own{n}.rs"), "search": "", "replace": code(n)})));
+            }
+            let gone = |i: &usize| !json!(m).to_string().contains(&format!("fn own{i}() {{}}"));
+            match (0..2).find(gone) {
+                _ if n == 59 => None,
+                Some(i) => Some(("restore_turn", json!({"turn": 2 + 2 * i}))),
+                None => read(n),
+            }
+        });
+        let restores = sent.last().unwrap().iter().filter(|m| m["tool_calls"].to_string().contains("restore_turn\"")).count();
+        assert!(restores == 4, "{restores} restores of two calls");
     }
 
     #[test]
