@@ -2,6 +2,7 @@
 //! sandboxed yet, so each one needs approval unless the user opts out.
 
 use crate::process;
+use crate::stop::Stop;
 use anyhow::{Context, Result, bail, ensure};
 use localforge_memory::estimate_tokens;
 use localforge_memory::prefix::ToolSpec;
@@ -65,6 +66,8 @@ pub struct Tools {
     root: PathBuf,
     approve: Approver,
     pub command_timeout: Duration,
+    /// Ends a command and refuses changes once it is set.
+    pub stop: Stop,
 }
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -131,7 +134,7 @@ impl Tools {
             .canonicalize()
             .with_context(|| format!("workspace not found: {}", root.display()))?;
         ensure!(root.is_dir(), "the workspace must be a folder");
-        Ok(Self { root, approve, command_timeout: Duration::from_secs(180) })
+        Ok(Self { root, approve, command_timeout: Duration::from_secs(180), stop: Stop::default() })
     }
 
     pub fn root(&self) -> &Path {
@@ -285,6 +288,7 @@ impl Tools {
         let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
+            self.stop.check()?;
             let Ok(kind) = e.file_type() else { continue };
             let path = e.path();
             if kind.is_dir() {
@@ -294,7 +298,7 @@ impl Tools {
                     }
                     continue;
                 }
-                // A folder we may not read must not hide the rest.
+                // A folder we may not read must not hide the rest. A stop comes up again.
                 if !self.walk_noting(&path, f, skipped).unwrap_or(true) {
                     return Ok(false);
                 }
@@ -324,7 +328,9 @@ impl Tools {
         let path = self.relative(full);
         // The project may hold a link such as AGENTS.md -> CLAUDE.md. Then both names count.
         let active = acts_by_itself(asked.trim()) || acts_by_itself(&path) || self.has_watched_link(&self.root, full);
-        ensure!(!active || (self.approve)(Ask::Edit { path: &path, text }), "the user declined this edit");
+        let allowed = !active || (self.approve)(Ask::Edit { path: &path, text });
+        self.stop.check()?;
+        ensure!(allowed, "the user declined this edit");
         Ok(())
     }
 
@@ -357,9 +363,9 @@ impl Tools {
 
     fn run_command(&mut self, args: &Value) -> Result<String> {
         let command = arg(args, "command")?;
-        if !(self.approve)(Ask::Command(command)) {
-            bail!("the user declined this command");
-        }
+        let allowed = (self.approve)(Ask::Command(command));
+        self.stop.check()?;
+        ensure!(allowed, "the user declined this command");
         let mut cmd = if cfg!(windows) {
             let mut c = process::command("powershell");
             // The policy only applies to this process. Without it, `npm` is blocked by default.
@@ -391,7 +397,7 @@ impl Tools {
             if let Some(s) = child.try_wait()? {
                 break Some(s);
             }
-            if start.elapsed() > self.command_timeout {
+            if self.stop.is_set() || start.elapsed() > self.command_timeout {
                 stop_tree(&mut child);
                 break None;
             }
@@ -401,6 +407,7 @@ impl Tools {
         match status {
             Some(s) if s.success() => Ok(format!("[exit 0]\n{text}")),
             Some(s) => bail!("[exit {}]\n{text}", s.code().unwrap_or(-1)),
+            None if self.stop.is_set() => bail!("[stopped by the user]\n{text}"),
             None => bail!("[stopped after {} s]\n{text}", self.command_timeout.as_secs()),
         }
     }
@@ -852,6 +859,32 @@ mod tests {
         assert!(err.contains("before"), "output was lost: {err}");
         std::thread::sleep(Duration::from_secs(4));
         assert!(!d.path().join("late.txt").exists(), "part of the command kept running");
+    }
+
+    #[test]
+    fn a_stop_ends_a_command_and_keeps_its_output() {
+        let (mut t, d) = tools(true);
+        let command = if cfg!(windows) {
+            "Write-Output before; powershell -NoProfile -Command 'Set-Content started x; Start-Sleep 3; Set-Content late.txt x'"
+        } else {
+            "echo before; (echo x > started; sleep 3; echo x > late.txt)"
+        };
+        let (stop, started) = (t.stop.clone(), d.path().join("started"));
+        let user = std::thread::spawn(move || {
+            while !started.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            stop.set();
+            Instant::now()
+        });
+        let err = call(&mut t, "run_command", json!({"command": command})).unwrap_err().to_string();
+        assert!(user.join().unwrap().elapsed() < Duration::from_secs(3));
+        assert!(err.contains("stopped by the user") && err.contains("before"), "{err}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!d.path().join("late.txt").exists(), "part of the command kept running");
+        // Nothing else is changed after a stop, even if it was allowed.
+        assert!(call(&mut t, "edit_file", json!({"path": "n.txt", "search": "", "replace": "x"})).is_err());
+        assert!(!d.path().join("n.txt").exists() && call(&mut t, "list_files", json!({})).is_err());
     }
 
     #[cfg(windows)]

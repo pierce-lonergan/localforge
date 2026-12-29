@@ -1,9 +1,11 @@
 //! Starts llama-server on a private port and stops it again.
 
+use crate::event::{Event, State};
 use crate::gguf::Gguf;
 use crate::llm::Client;
 use crate::plan::{self, Plan, Shape};
 use crate::process;
+use crate::stop::Stop;
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
 use std::net::TcpListener;
@@ -60,8 +62,8 @@ impl Launch {
         Ok(Self { bin, model: model.to_owned(), plan })
     }
 
-    /// Start the server and wait until the model is loaded.
-    pub fn start(&self) -> Result<Server> {
+    /// Start the server and wait until the model is loaded. Reports the seconds so far.
+    pub fn start(&self, stop: &Stop, on_event: &mut dyn FnMut(Event)) -> Result<Server> {
         let Self { bin, model, plan } = self;
         ensure!(model.is_file(), "model file not found: {}", model.display());
         let log = &std::env::temp_dir().join(format!("localforge-server-{}.log", std::process::id()));
@@ -95,19 +97,21 @@ impl Launch {
         let child = cmd.spawn().with_context(|| format!("cannot start {}", bin.display()))?;
         let client = Client::new(&format!("http://127.0.0.1:{port}"), Some(key), false)?;
         let mut server = Server { child, client };
-        server.wait_ready(LOAD_LIMIT, log)?;
+        server.wait_ready(LOAD_LIMIT, log, stop, on_event)?;
         Ok(server)
     }
 }
 
 impl Server {
-    fn wait_ready(&mut self, limit: Duration, log: &Path) -> Result<()> {
+    fn wait_ready(&mut self, limit: Duration, log: &Path, stop: &Stop, on_event: &mut dyn FnMut(Event)) -> Result<()> {
         let start = Instant::now();
-        let mut next_note = Duration::from_secs(20);
+        let mut told = None;
         while start.elapsed() < limit {
-            if start.elapsed() > next_note {
-                eprintln!("  still loading the model ({} s)", start.elapsed().as_secs());
-                next_note += Duration::from_secs(30);
+            stop.check()?;
+            let seconds = Some(start.elapsed().as_secs());
+            if told != seconds {
+                told = seconds;
+                on_event(Event::Status { state: State::LoadingModel, seconds });
             }
             if let Some(status) = self.child.try_wait()? {
                 // The log can hold file names in another encoding.
@@ -191,7 +195,27 @@ mod tests {
         let child = Command::new(shell).args(wait).stdin(Stdio::piped()).spawn().unwrap();
         let client = Client::new(&url, Some("right".into()), false).unwrap();
         let mut server = Server { child, client };
-        assert!(server.wait_ready(Duration::from_secs(5), Path::new("none")).is_err());
+        assert!(server.wait_ready(Duration::from_secs(5), Path::new("none"), &Stop::default(), &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_a_model_and_its_server() {
+        let (shell, wait) = if cfg!(windows) { ("powershell", ["-Command", "[Console]::In.ReadToEnd()"]) } else { ("sh", ["-c", "cat"]) };
+        let child = Command::new(shell).args(wait).stdin(Stdio::piped()).spawn().unwrap();
+        let mut server = Server { child, client: Client::new("http://127.0.0.1:9", None, false).unwrap() };
+        let (stop, mut seen) = (Stop::default(), Vec::new());
+        let flag = stop.clone();
+        let mut on_event = |e| {
+            if matches!(e, Event::Status { state: State::LoadingModel, seconds: Some(1..) }) {
+                flag.set();
+            }
+            seen.push(e);
+        };
+        let start = Instant::now();
+        let err = server.wait_ready(Duration::from_secs(60), Path::new("none"), &stop, &mut on_event).unwrap_err();
+        assert!(err.is::<crate::stop::Stopped>() && !seen.is_empty(), "{err}");
+        drop(server);
+        assert!(start.elapsed() < Duration::from_secs(20));
     }
 
     /// A bare name would be searched for on PATH instead of using the file that was checked.
@@ -207,7 +231,7 @@ mod tests {
         std::fs::write(&log, b"cannot allocate buffer for caf\xe9.gguf\n").unwrap();
         let child = Command::new(if cfg!(windows) { "hostname" } else { "true" }).stdout(Stdio::null()).spawn().unwrap();
         let client = Client::new("http://127.0.0.1:9", None, false).unwrap();
-        let err = Server { child, client }.wait_ready(Duration::from_secs(20), &log).unwrap_err().to_string();
+        let err = Server { child, client }.wait_ready(Duration::from_secs(20), &log, &Stop::default(), &mut |_| {}).unwrap_err().to_string();
         assert!(err.contains("cannot allocate buffer"), "{err}");
     }
 

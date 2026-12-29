@@ -1,0 +1,198 @@
+//! What a run reports while it works. As JSON, these are the events and items that the
+//! interface of the desktop app knows.
+
+use crate::agent::{Outcome, Totals};
+use crate::diff;
+use crate::llm::ServerError;
+use crate::show::safe;
+use crate::stop::Stopped;
+use serde::{Serialize, Serializer};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Status {
+        state: State,
+        /// How long the model has been loading.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seconds: Option<u64>,
+    },
+    /// More of the reply that is being written.
+    Delta { text: String },
+    /// A finished item, or an update of the one with the same id.
+    Item { item: Item },
+    /// Needs a yes or no, see `approval`.
+    Ask { ask: u64, kind: AskKind, path: Option<String>, text: String, length: usize, shortened: bool },
+    Answered { ask: u64, allow: bool },
+    Usage { prompt: u64, window: u64, cached: u64 },
+    Done { totals: Totals },
+    Error { text: String, hint: Option<String> },
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    LoadingModel,
+    /// The model is reading the prompt.
+    Reading,
+    Writing,
+    Tool,
+    /// For the user's answer.
+    Waiting,
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskKind {
+    Command,
+    Edit,
+}
+
+/// A part of a conversation, as shown to the user.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Item {
+    User { id: String, text: String },
+    Text { id: String, text: String },
+    Tool(ToolItem),
+    Notice {
+        id: String,
+        text: String,
+        /// Other words for the command line.
+        #[serde(skip)]
+        line: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ToolItem {
+    pub id: String,
+    #[serde(serialize_with = "shown_name")]
+    pub tool: String,
+    pub target: String,
+    pub state: ToolState,
+    /// What the model saw, secrets included. It is not stored in this form.
+    pub output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<Vec<diff::Line>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolState {
+    Running,
+    Done,
+    Failed,
+    /// The user said no.
+    Declined,
+}
+
+/// The interface calls recalling notes a search.
+fn shown_name<S: Serializer>(tool: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(if tool == "memory_recall" { "memory_search" } else { tool })
+}
+
+/// Advice in an error that only fits the command line, and what to tell others instead.
+const HINTS: &[(&str, &str)] = &[
+    ("; try a higher --max-output", "Ask for a smaller step, such as one file at a time."),
+    ("; install llama.cpp or pass --server-bin", "Install Ollama or llama.cpp, or choose llama-server in the settings."),
+];
+
+impl Event {
+    pub fn status(state: State) -> Self {
+        Event::Status { state, seconds: None }
+    }
+
+    /// The last event of a run. The agent does not send it, so that a program can first get
+    /// ready for the next run.
+    pub fn ending(result: &anyhow::Result<Outcome>) -> Self {
+        let error = match result {
+            Ok(out) => return Event::Done { totals: out.totals },
+            Err(e) if e.is::<Stopped>() => return Event::Stopped,
+            Err(e) => e,
+        };
+        let mut text = safe(&format!("{error:#}"));
+        let mut hint = None;
+        if let Some((advice, instead)) = HINTS.iter().find(|(advice, _)| text.contains(advice)) {
+            text = text.replace(advice, "");
+            hint = Some(*instead);
+        } else if text.contains("no longer fits") || error.downcast_ref().is_some_and(ServerError::is_too_long) {
+            hint = Some("Start a new chat, or choose a larger context window in the settings.");
+        }
+        Event::Error { text, hint: hint.map(str::to_owned) }
+    }
+
+    /// The event as JSON, with the chat it belongs to.
+    pub fn for_chat(&self, chat: &str) -> Value {
+        let mut v = json!(self);
+        v["chat"] = json!(chat);
+        v
+    }
+}
+
+impl Item {
+    /// What the command line prints: one short line for a notice or a finished tool call.
+    pub fn line(&self) -> Option<String> {
+        match self {
+            Item::Notice { text, line, .. } => Some(line.as_ref().unwrap_or(text).clone()),
+            Item::Tool(t) => match t.state {
+                ToolState::Running => None,
+                ToolState::Done => Some(format!("{} {}", t.tool, t.target)),
+                ToolState::Failed | ToolState::Declined => Some(format!("{} {} (failed)", t.tool, t.target)),
+            },
+            Item::User { .. } | Item::Text { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    #[test]
+    fn events_have_the_names_of_the_contract() {
+        let tool = ToolItem {
+            id: "t3".into(), tool: "memory_recall".into(), target: "build".into(), state: ToolState::Declined,
+            output: "x".into(), diff: None,
+        };
+        let edit = ToolItem { tool: "edit_file".into(), diff: Some(diff::lines("a", "b")), ..tool.clone() };
+        let totals = Totals { steps: 2, prompt_tokens: 9, cached_tokens: 5, output_tokens: 3, sweeps: 1, seconds: 1.5 };
+        for (event, want) in [
+            (Event::Status { state: State::LoadingModel, seconds: Some(4) }, json!({"type": "status", "state": "loading_model", "seconds": 4})),
+            (Event::status(State::Idle), json!({"type": "status", "state": "idle"})),
+            (Event::Delta { text: "a".into() }, json!({"type": "delta", "text": "a"})),
+            (Event::Item { item: Item::Tool(tool) }, json!({"type": "item", "item": {"id": "t3", "type": "tool",
+                "tool": "memory_search", "target": "build", "state": "declined", "output": "x"}})),
+            (Event::Item { item: Item::Tool(edit) }, json!({"type": "item", "item": {"id": "t3", "type": "tool",
+                "tool": "edit_file", "target": "build", "state": "declined", "output": "x",
+                "diff": [{"kind": "-", "text": "a"}, {"kind": "+", "text": "b"}]}})),
+            (Event::Item { item: Item::Notice { id: "n1".into(), text: "b".into(), line: Some("c".into()) } },
+                json!({"type": "item", "item": {"id": "n1", "type": "notice", "text": "b"}})),
+            (Event::Usage { prompt: 1, window: 2, cached: 3 }, json!({"type": "usage", "prompt": 1, "window": 2, "cached": 3})),
+            (Event::Done { totals }, json!({"type": "done", "totals": {"steps": 2, "prompt": 9, "cached": 5, "output": 3, "cleanups": 1, "seconds": 1.5}})),
+            (Event::Stopped, json!({"type": "stopped"})),
+        ] {
+            assert_eq!(json!(event), want);
+        }
+        assert_eq!(Event::Stopped.for_chat("7"), json!({"type": "stopped", "chat": "7"}));
+    }
+
+    #[test]
+    fn an_error_is_a_sentence_without_command_line_advice() {
+        let ending = |e| match Event::ending(&Err(e)) {
+            Event::Error { text, hint } => (text, hint),
+            other => panic!("{other:?}"),
+        };
+        let (text, hint) = ending(anyhow!("llama-server not found; install llama.cpp or pass --server-bin"));
+        assert!(text == "llama-server not found" && hint.unwrap().contains("Ollama"));
+        let long = ServerError { status: 400, body: "exceed_context_size\u{1b}".into() };
+        let (text, hint) = ending(long.into());
+        assert!(!text.contains('\u{1b}') && hint.unwrap().contains("new chat"));
+        assert_eq!(ending(anyhow!("cause").context("what failed")), ("what failed: cause".into(), None));
+        assert_eq!(Event::ending(&Err(anyhow!(Stopped).context("loading"))), Event::Stopped);
+    }
+}

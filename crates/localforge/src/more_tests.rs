@@ -2,8 +2,9 @@
 
 use crate::agent::tests::{calls, fake_server, run, run_in, says};
 use crate::gguf::{Gguf, Meta};
-use crate::llm::Client;
+use crate::llm::{Client, Request};
 use crate::plan::{Plan, Shape};
+use crate::stop::Stop;
 use crate::tools::Tools;
 use localforge_memory::embed::HashEmbedder;
 use localforge_memory::store::Store;
@@ -106,7 +107,8 @@ fn the_key_is_sent_and_redirects_are_not_followed() {
     answer_once(other, "200 OK".into(), r#"{"choices": [{"message": {"content": "x"}}]}"#);
     let sent = answer_once(server, format!("307 Temporary Redirect\r\nLocation: http://{to}/v1/chat/completions"), "");
     let c = Client::new(&format!("http://{from}"), Some("k123".into()), false).unwrap();
-    let err = c.chat("m", &[], &Value::Null, 1, 0.0).unwrap_err().to_string();
+    let request = Request { model: "m", messages: &[], tools: &Value::Null, max_tokens: 1, temperature: 0.0 };
+    let err = c.chat(&request, &Stop::default(), &mut |_| {}).unwrap_err().to_string();
     assert!(err.contains("307"), "{err}");
     assert!(sent.join().unwrap().contains("authorization: bearer k123"));
 }

@@ -4,7 +4,8 @@
 //! managed. It measures tokens and time. It does not measure whether answers get better.
 
 use crate::agent::render;
-use crate::llm::Client;
+use crate::llm::{Client, Request, Stats};
+use crate::stop::Stop;
 use anyhow::{Result, ensure};
 use localforge_memory::context::{Message, Role, Strategy, SweepPolicy, WorkingContext};
 use serde::Serialize;
@@ -33,7 +34,7 @@ pub fn run(client: &Client, model: &str, n_ctx: usize, steps: usize, mut progres
     let mut rows = Vec::new();
     // The first request pays for GPU start-up, so make one that is not counted.
     let warm_up = json!({"role": "user", "content": "Warm-up text for the server. ".repeat(400)});
-    let first = client.chat(model, &[warm_up], &Value::Null, 1, 0.0)?.stats;
+    let first = ask(client, model, &[warm_up])?;
     // Zero tokens out of zero would look like a perfect hit rate.
     ensure!(first.prompt_tokens > 0, "this server does not report token counts, so there is nothing to measure");
     for (i, &(name, strategy, volatile)) in CASES.iter().enumerate() {
@@ -51,7 +52,7 @@ pub fn run(client: &Client, model: &str, n_ctx: usize, steps: usize, mut progres
         };
         for step in 0..steps {
             row.sweeps += ctx.maybe_sweep().is_some() as usize;
-            let r = client.chat(model, &render(&system(step), &ctx), &Value::Null, 1, 0.0)?.stats;
+            let r = ask(client, model, &render(&system(step), &ctx))?;
             row.prompt_tokens += r.prompt_tokens;
             row.processed_tokens += r.prompt_tokens.saturating_sub(r.cached_tokens);
             row.prefill_seconds += r.prompt_ms / 1000.0;
@@ -63,6 +64,12 @@ pub fn run(client: &Client, model: &str, n_ctx: usize, steps: usize, mut progres
         rows.push(row);
     }
     Ok(rows)
+}
+
+/// Have the server read a prompt and write one token.
+fn ask(client: &Client, model: &str, messages: &[Value]) -> Result<Stats> {
+    let request = Request { model, messages, tools: &Value::Null, max_tokens: 1, temperature: 0.0 };
+    Ok(client.chat(&request, &Stop::default(), &mut |_| {})?.stats)
 }
 
 /// One scripted step: the model asks for a file and gets about 900 tokens of code.

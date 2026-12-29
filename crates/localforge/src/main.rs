@@ -1,10 +1,13 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use localforge::chat::{self, Conversation};
 use localforge::data::{embedder, open_store, project_name};
+use localforge::event::{Event, State};
 use localforge::llm::Client;
 use localforge::plan::{Plan, Shape, gib};
 use localforge::server::{Launch, Server};
 use localforge::show::{for_terminal, safe, safe_line, without_padding};
+use localforge::stop::Stop;
 use localforge::{agent, bench, code, gguf, notes, plan, server, tools};
 use localforge_memory::recall::RecallOptions;
 use localforge_memory::store::AtomKind;
@@ -144,7 +147,7 @@ impl ModelArgs {
             "starting llama-server: {}/{} layers on GPU, context {}",
             plan.gpu_layers.saturating_sub(1), plan.layers, plan.ctx
         );
-        Ok((Backend::Own(launch.start()?), plan.ctx as usize))
+        Ok((Backend::Own(launch.start(&Stop::default(), &mut printer())?), plan.ctx as usize))
     }
 }
 
@@ -184,18 +187,17 @@ fn start() -> Result<()> {
             let (backend, n_ctx) = model.connect()?;
             // The prompt gets what the reply leaves free.
             let max_output = max_output.unwrap_or((n_ctx / 4).min(4096) as u32);
-            let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            let mut chat = Conversation::new(chat::new_id()?, &root, n_ctx);
             let out = agent::Agent {
                 client: backend.client(),
                 store: &mut store,
                 embedder: &embedder,
                 tools: &mut tools,
                 project: project_name(&root),
-                session: format!("{}-{}", started.as_millis(), std::process::id()),
                 options: agent::Options { model: model.model, n_ctx, max_steps, max_output, temperature },
-                log: Box::new(|line| eprintln!("  {}", safe_line(&line))),
+                on_event: Box::new(printer()),
             }
-            .run(&task)?;
+            .run(&mut chat, &task)?;
             let t = out.totals;
             println!("{}", safe(&out.answer));
             eprintln!(
@@ -219,6 +221,23 @@ fn start() -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+/// Prints what a run reports, one short line each.
+fn printer() -> impl FnMut(Event) {
+    let mut next_note = 20;
+    move |event| match event {
+        Event::Status { state: State::LoadingModel, seconds: Some(s) } if s >= next_note => {
+            eprintln!("  still loading the model ({s} s)");
+            next_note += 30;
+        }
+        Event::Item { item } => {
+            if let Some(line) = item.line() {
+                eprintln!("  {}", safe_line(&line));
+            }
+        }
+        _ => {}
     }
 }
 

@@ -54,6 +54,18 @@ Replaced notes keep an end date and a link to their replacement. Nothing is dele
 
 Levels run from untrusted external text, through agent notes and verified results, to the user's own notes. A less trusted source cannot replace a more trusted note, and untrusted text can never create a rule. The database enforces the last point as well as the code.
 
+## Runs, chats and events
+
+The agent is a library, `crates/localforge`, with the command line on top. The desktop app will use the same library.
+
+- **Events.** A run reports what it does as events: the state, pieces of the reply, tool calls with their output, and token counts. The command line prints some of them as lines.
+- **Live text.** Replies are read as a stream. A server that does not stream still works, but its reply shows up in one piece.
+- **Stop.** One flag ends a run. It closes the connection to the model server, ends a running command with everything it started, and counts as a no to an open question. Text that had arrived stays, and every tool call gets a result, so the chat can go on.
+- **Follow-ups.** A chat keeps its working context between messages, so the next message only adds to the prompt. `AGENTS.md` is read when a chat starts or is opened again, not in between.
+- **Earlier chats.** A chat can be opened again from the ledger. The model then gets the latest messages and answers, in at most a quarter of the window, and no tool output. The same happens to an open chat when its messages alone fill half of the room for the prompt.
+
+Tool output is reported as the model saw it, secrets included. Only the copy in the ledger has them removed.
+
 ## Differences from the original design
 
 The project started from a longer design study. The code departs from it where testing or closer reading gave a reason to.

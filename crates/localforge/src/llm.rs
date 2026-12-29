@@ -1,7 +1,9 @@
 //! Minimal client for an OpenAI-compatible chat endpoint.
 
+use crate::stop::Stop;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -60,7 +62,25 @@ pub struct Reply {
     pub stats: Stats,
 }
 
-/// How long to wait for a reply, which arrives in one piece. A big model on the CPU can take
+pub struct Request<'a> {
+    pub model: &'a str,
+    pub messages: &'a [Value],
+    pub tools: &'a Value,
+    pub max_tokens: u32,
+    pub temperature: f32,
+}
+
+/// A part of a reply that just arrived.
+pub enum Piece<'a> {
+    Text(&'a str),
+    /// The model is thinking or writing a tool call.
+    Hidden,
+}
+
+/// Bytes a streamed reply may always have. ureq has the same limit for one that is sent whole.
+const MAX_REPLY: u64 = 10 << 20;
+
+/// How long to wait for a whole reply. A big model on the CPU can take
 /// many minutes to read the prompt and most of a second per token. A server that crashes
 /// closes the connection, so this only bounds one that hangs.
 fn reply_limit(max_tokens: u32) -> Duration {
@@ -132,30 +152,151 @@ impl Client {
         Ok(true)
     }
 
-    pub fn chat(&self, model: &str, messages: &[Value], tools: &Value, max_tokens: u32, temperature: f32) -> Result<Reply> {
+    /// Ask for a reply and report its pieces as they arrive. A server that does not stream
+    /// sends it whole. Setting `stop` ends the request with the error `Stopped`.
+    pub fn chat(&self, request: &Request, stop: &Stop, on_piece: &mut dyn FnMut(Piece)) -> Result<Reply> {
+        // An agent for this request alone, because a stop closes all of its connections.
+        let http = ureq::Agent::new_with_config(self.http.config().clone());
+        stop.watch(Some(http.clone()));
+        let reply = self.request(&http, request, on_piece);
+        stop.watch(None);
+        stop.check()?;
+        reply
+    }
+
+    fn request(&self, http: &ureq::Agent, r: &Request, on_piece: &mut dyn FnMut(Piece)) -> Result<Reply> {
         let mut body = json!({
-            "model": model, "messages": messages, "max_tokens": max_tokens,
-            "temperature": temperature, "stream": false,
+            "model": r.model, "messages": r.messages, "max_tokens": r.max_tokens,
+            "temperature": r.temperature, "stream": true, "stream_options": {"include_usage": true},
         });
-        if tools.as_array().is_some_and(|t| !t.is_empty()) {
-            body["tools"] = tools.clone();
+        if r.tools.as_array().is_some_and(|t| !t.is_empty()) {
+            body["tools"] = r.tools.clone();
         }
-        let mut req = self
-            .http
+        let mut req = http
             .post(format!("{}/v1/chat/completions", self.base))
             .config()
-            .timeout_global(Some(reply_limit(max_tokens)))
+            .timeout_global(Some(reply_limit(r.max_tokens)))
             .build();
         if let Some(k) = &self.key {
             req = req.header("Authorization", format!("Bearer {k}"));
         }
         let mut res = req.send_json(&body).context("the model server did not answer")?;
         let status = res.status();
+        if status.is_success() && res.body().mime_type() == Some("text/event-stream") {
+            // Each token comes with a few hundred bytes around it.
+            let limit = MAX_REPLY + 1024 * u64::from(r.max_tokens);
+            return read_stream(res.body_mut().with_config().limit(limit).reader(), on_piece);
+        }
         let text = res.body_mut().read_to_string()?;
         if !status.is_success() {
             bail!(ServerError { status: status.as_u16(), body: text.chars().take(600).collect() });
         }
         parse_reply(&serde_json::from_str(&text).context("the reply was not JSON")?)
+    }
+}
+
+/// Read server-sent events up to the end of the reply.
+fn read_stream(body: impl Read, on_piece: &mut dyn FnMut(Piece)) -> Result<Reply> {
+    const BROKEN: &str = "the model server broke off in the middle of its reply";
+    let (mut body, mut line, mut parts) = (BufReader::new(body), Vec::new(), Parts::default());
+    loop {
+        line.clear();
+        if body.read_until(b'\n', &mut line).context(BROKEN)? == 0 {
+            ensure!(!parts.finish.is_null(), BROKEN);
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        match text.strip_prefix("data:").map(str::trim) {
+            None | Some("") => {}
+            Some("[DONE]") => break,
+            Some(data) => parts.add(&serde_json::from_str(data).context("a part of the reply was not JSON")?, on_piece)?,
+        }
+    }
+    parse_reply(&parts.whole())
+}
+
+/// A streamed reply that is being put together.
+#[derive(Default)]
+struct Parts {
+    content: String,
+    calls: Vec<CallParts>,
+    finish: Value,
+    usage: Value,
+    timings: Value,
+}
+
+struct CallParts {
+    index: Option<u64>,
+    id: String,
+    name: String,
+    args: String,
+}
+
+impl Parts {
+    fn add(&mut self, v: &Value, on_piece: &mut dyn FnMut(Piece)) -> Result<()> {
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            // Too late for a status line, so the server puts the status in the text.
+            let status = e["code"].as_u64().and_then(|c| u16::try_from(c).ok()).filter(|c| (400..600).contains(c));
+            bail!(ServerError { status: status.unwrap_or(500), body: e.to_string().chars().take(600).collect() });
+        }
+        // The counts come in the last parts, which may have no choices.
+        let choice = &v["choices"][0];
+        for (kept, new) in [(&mut self.usage, &v["usage"]), (&mut self.timings, &v["timings"]), (&mut self.finish, &choice["finish_reason"])] {
+            if !new.is_null() {
+                *kept = new.clone();
+            }
+        }
+        let text = |key: &str| choice["delta"][key].as_str().filter(|s| !s.is_empty());
+        if let Some(s) = text("content") {
+            self.content += s;
+            on_piece(Piece::Text(s));
+        }
+        let calls = choice["delta"]["tool_calls"].as_array();
+        if text("reasoning_content").is_some() || calls.is_some_and(|c| !c.is_empty()) {
+            on_piece(Piece::Hidden);
+        }
+        calls.into_iter().flatten().try_for_each(|c| self.add_call(c))
+    }
+
+    fn add_call(&mut self, c: &Value) -> Result<()> {
+        ensure!(c.is_object(), "the reply has a tool call that is not an object");
+        let (index, id) = (c["index"].as_u64(), c["id"].as_str().unwrap_or_default());
+        // Some servers leave out the index, or give every call the same one. Then the id tells
+        // where a new call starts.
+        let same = |old: &&mut CallParts| (index.is_none() || old.index == index) && (id.is_empty() || old.id.is_empty() || old.id == id);
+        let at = match self.calls.iter_mut().rev().find(same) {
+            Some(old) => old,
+            None => {
+                ensure!(self.calls.len() < 256, "the reply has too many tool calls");
+                self.calls.push(CallParts { index, id: String::new(), name: String::new(), args: String::new() });
+                self.calls.last_mut().context("a call was just added")?
+            }
+        };
+        if at.id.is_empty() {
+            at.id = id.to_owned();
+        }
+        if at.name.is_empty() {
+            at.name = c["function"]["name"].as_str().unwrap_or_default().to_owned();
+        }
+        match &c["function"]["arguments"] {
+            Value::Null => {}
+            Value::String(s) => at.args += s,
+            other => at.args = other.to_string(),
+        }
+        Ok(())
+    }
+
+    /// The reply as a server sends it in one piece.
+    fn whole(self) -> Value {
+        let calls: Vec<Value> = self
+            .calls
+            .into_iter()
+            .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.args}}))
+            .collect();
+        json!({
+            "choices": [{"finish_reason": self.finish, "message": {"content": self.content, "tool_calls": calls}}],
+            "usage": self.usage, "timings": self.timings,
+        })
     }
 }
 
@@ -205,6 +346,7 @@ fn parse_reply(v: &Value) -> Result<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::tests::fake_stream;
 
     #[test]
     fn only_this_machine_unless_allowed() {
@@ -248,7 +390,135 @@ mod tests {
             let text = r#"{"choices": [{"message": {"content": "slow"}}]}"#;
             let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}", text.len());
         });
-        assert_eq!(c.chat("m", &[], &Value::Null, 1, 0.0).unwrap().content, "slow");
+        assert_eq!(chat(&c, 1, &Stop::default()).0.unwrap().content, "slow");
+    }
+
+    /// The reply, and what was reported while it arrived. `None` stands for a hidden piece.
+    fn chat(c: &Client, max_tokens: u32, stop: &Stop) -> (Result<Reply>, Vec<Option<String>>) {
+        let mut seen = Vec::new();
+        let request = Request { model: "m", messages: &[], tools: &Value::Null, max_tokens, temperature: 0.0 };
+        let reply = c.chat(&request, stop, &mut |p| seen.push(if let Piece::Text(t) = p { Some(t.to_owned()) } else { None }));
+        (reply, seen)
+    }
+
+    /// The same for a server that sends this body as a stream and then closes the connection.
+    fn stream(body: &str) -> (Result<Reply>, Vec<Option<String>>) {
+        chat(&fake_stream(vec![body.to_owned()]).0, 1, &Stop::default())
+    }
+
+    fn event(delta: Value) -> String {
+        format!("data: {}\n\n", json!({"choices": [{"index": 0, "delta": delta, "finish_reason": null}]}))
+    }
+
+    fn end(reason: &str) -> String {
+        format!("data: {}\n\n", json!({"choices": [{"delta": {}, "finish_reason": reason}]}))
+    }
+
+    #[test]
+    fn a_stream_is_reported_as_it_arrives_and_put_together() {
+        let call = |c: Value| event(json!({"tool_calls": [c]}));
+        let body = [
+            ": a comment\r\n\r\nevent: message\n".into(),
+            event(json!({"role": "assistant", "content": null})),
+            event(json!({"reasoning_content": "hm"})),
+            event(json!({"content": "I will "})),
+            event(json!({"content": "l\u{f6}ok"})).replace('\n', "\r\n"),
+            call(json!({"index": 0, "id": "a", "type": "function", "function": {"name": "read_file", "arguments": "{\"pa"}})),
+            call(json!({"index": 1, "id": "b", "function": {"name": "search", "arguments": "{}"}})),
+            call(json!({"index": 0, "function": {"arguments": "th\": \"x\"}"}})),
+            end("tool_calls"),
+            "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 100, \"completion_tokens\": 7}, \"timings\": {\"cache_n\": 90, \"prompt_ms\": 5.5}}\n\n".into(),
+            "data: [DONE]\n\ndata: not read any more\n".into(),
+        ]
+        .concat();
+        let (reply, seen) = stream(&body);
+        let r = reply.unwrap();
+        assert_eq!(seen, [None, Some("I will ".into()), Some("l\u{f6}ok".into()), None, None, None]);
+        assert_eq!((r.content.as_str(), r.calls.len(), r.truncated), ("I will l\u{f6}ok", 2, false));
+        assert_eq!((r.calls[0].args.as_ref().unwrap(), r.calls[1].name.as_str()), (&json!({"path": "x"}), "search"));
+        assert_eq!(r.raw_calls.unwrap()[0], json!({"id": "a", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"x\"}"}}));
+        assert_eq!((r.stats.prompt_tokens, r.stats.cached_tokens, r.stats.output_tokens, r.stats.prompt_ms), (100, 90, 7, 5.5));
+
+        // The last line can be missing, but not the reason to end.
+        assert!(stream(&(event(json!({"content": "a"})) + &end("length"))).0.unwrap().truncated);
+        assert_eq!(stream("data: [DONE]").0.unwrap().content, "");
+    }
+
+    #[test]
+    fn calls_are_told_apart_without_a_useful_index() {
+        for index in [json!(0), json!(null)] {
+            let call = |id: Value, args: Value| event(json!({"tool_calls": [{"index": index, "id": id, "function": {"name": "f", "arguments": args}}]}));
+            let body = [
+                call(json!("a"), json!("{\"x\":")), call(json!("a"), json!("1}")), call(json!("b"), json!({"x": 2})),
+                call(json!("c"), json!("{\"x\"")), call(json!(null), json!(": 3}")), end("tool_calls"),
+            ]
+            .concat();
+            let calls = stream(&body).0.unwrap().calls;
+            assert_eq!(calls.iter().map(|c| c.args.as_ref().unwrap()["x"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3], "{index}");
+            assert!(calls.iter().all(|c| c.name == "f"));
+        }
+    }
+
+    #[test]
+    fn a_broken_stream_is_an_error() {
+        let text = event(json!({"content": "half"}));
+        for (body, want) in [
+            (String::new(), "broke off"),
+            (text.clone(), "broke off"),
+            (format!("{text}data: {{\"choices\": [{{\"del"), "not JSON"),
+            (event(json!({"tool_calls": ["oops"]})), "not an object"),
+            ((0..300).map(|i| event(json!({"tool_calls": [{"index": i}]}))).collect(), "too many"),
+            // Larger than the server may send, on one line or many.
+            (format!("data: \"{}", "x".repeat(11 << 20)), "limit"),
+            (event(json!({"content": "x".repeat(1 << 20)})).repeat(11), "limit"),
+        ] {
+            let err = format!("{:#}", stream(&body).0.unwrap_err());
+            assert!(err.contains(want), "{err}");
+        }
+        let failed = |e: Value| {
+            let err = stream(&format!("{text}data: {}\n\n", json!({"error": e}))).0.unwrap_err();
+            let e = err.downcast_ref::<ServerError>().unwrap();
+            (e.status, e.is_too_long())
+        };
+        assert_eq!(failed(json!({"code": 500, "message": "cannot parse"})), (500, false));
+        assert_eq!(failed(json!({"code": 400, "type": "exceed_context_size_error"})), (400, true));
+        assert_eq!(failed(json!("odd")), (500, false));
+    }
+
+    #[test]
+    fn a_stop_closes_the_connection_at_once() {
+        use std::io::Write;
+        // The server is still reading the prompt, or in the middle of its reply.
+        for start in ["", "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\": [{\"delta\": {\"content\": \"a\"}}]}\n\n"] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let c = Client::new(&format!("http://{}", server.local_addr().unwrap()), None, false).unwrap();
+            let stop = Stop::default();
+            let flag = stop.clone();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = server.accept().unwrap();
+                s.write_all(start.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                flag.set();
+                // Reads the request and then the end of the connection. It would fail after 10 s.
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut buf = [0; 4096];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => return true,
+                        Ok(_) => {}
+                        Err(e) => return e.kind() == std::io::ErrorKind::ConnectionReset || e.kind() == std::io::ErrorKind::ConnectionAborted,
+                    }
+                }
+            });
+            let begin = std::time::Instant::now();
+            let (reply, seen) = chat(&c, 1, &stop);
+            assert!(reply.unwrap_err().is::<crate::stop::Stopped>());
+            assert!(begin.elapsed() < Duration::from_secs(5));
+            assert_eq!(seen.len(), usize::from(!start.is_empty()));
+            assert!(server.join().unwrap(), "the connection is still open");
+            // A flag that is already set ends the next request as well.
+            assert!(chat(&c, 1, &stop).0.unwrap_err().is::<crate::stop::Stopped>());
+        }
     }
 
     /// The check runs in a child process, because proxies are read from the environment.

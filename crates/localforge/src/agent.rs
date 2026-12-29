@@ -1,17 +1,21 @@
 //! The agent loop: ask the model, run its tools, remember what happened.
 
-use crate::llm::{Client, Reply, ServerError, ToolCall};
+use crate::chat::{self, Conversation, ERROR, NO_REPLY};
+use crate::event::{Event, Item, State};
+use crate::llm::{Client, Piece, Reply, Request, ServerError, ToolCall};
 use crate::tools::{self, Tools};
 use anyhow::{Context, Result, bail, ensure};
-use localforge_memory::context::{Message, Role, SweepPolicy, WorkingContext};
+use localforge_memory::context::{Message, Role, WorkingContext};
 use localforge_memory::embed::Embedder;
 use localforge_memory::estimate_tokens;
 use localforge_memory::prefix::{self, Prefix, PrefixInput, SharedCore};
 use localforge_memory::recall::{InContext, Recall, RecallOptions};
 use localforge_memory::scrub::scrub;
 use localforge_memory::store::{Anchor, AtomDraft, AtomKind, Scope, Store, Trust, TurnDraft};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
+use std::time::Instant;
 
 const PREAMBLE: &str = "You are LocalForge, a coding agent working in the user's project folder.
 Use the tools to look at the code before changing it, and make small edits.
@@ -39,36 +43,47 @@ pub struct Agent<'a> {
     pub embedder: &'a dyn Embedder,
     pub tools: &'a mut Tools,
     pub project: String,
-    pub session: String,
     pub options: Options,
-    /// Called with one short line per event.
-    pub log: Box<dyn FnMut(String)>,
+    /// Called for everything that happens in a run, but not for its end.
+    pub on_event: Box<dyn FnMut(Event)>,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize)]
 pub struct Totals {
     pub steps: usize,
+    #[serde(rename = "prompt")]
     pub prompt_tokens: u64,
+    #[serde(rename = "cached")]
     pub cached_tokens: u64,
+    #[serde(rename = "output")]
     pub output_tokens: u64,
+    #[serde(rename = "cleanups")]
     pub sweeps: usize,
+    pub seconds: f64,
 }
 
+#[derive(Debug)]
 pub struct Outcome {
     pub answer: String,
     pub totals: Totals,
 }
 
-/// Build the fixed prefix for a project from its AGENTS.md.
-pub fn build_prefix(root: &Path) -> Prefix {
-    prefix::build(PrefixInput {
+/// Build the fixed prefix for a project from its AGENTS.md, with warnings for the user.
+pub fn build_prefix(root: &Path) -> (Prefix, Vec<String>) {
+    let prefix = prefix::build(PrefixInput {
         preamble: PREAMBLE.into(),
         tools: tools::specs(),
         shared: Vec::<SharedCore>::new(),
         agents_md: read_inside(root, "AGENTS.md").unwrap_or_default(),
         memory_index: String::new(),
         skills: vec![],
-    })
+    });
+    let volatile = |v: &String| format!("warning: '{v}' in the prompt prefix will defeat caching if it changes");
+    let mut warnings: Vec<String> = prefix.volatile.iter().map(volatile).collect();
+    if unusable_rules(root) {
+        warnings.push("warning: AGENTS.md is not used. It has to be UTF-8 text inside the project, at most 64 KB".into());
+    }
+    (prefix, warnings)
 }
 
 /// Text of a normal file that really is inside `root`. A repository can hold links that
@@ -135,54 +150,114 @@ pub fn render(system: &str, ctx: &WorkingContext) -> Vec<Value> {
 }
 
 impl Agent<'_> {
-    pub fn run(&mut self, task: &str) -> Result<Outcome> {
-        let prefix = build_prefix(self.tools.root());
-        for v in &prefix.volatile {
-            (self.log)(format!("warning: '{v}' in the prompt prefix will defeat caching if it changes"));
+    /// Work on the user's next message. If this fails or is stopped, `chat` keeps what has
+    /// happened so far and can take another message.
+    pub fn run(&mut self, chat: &mut Conversation, task: &str) -> Result<Outcome> {
+        let start = Instant::now();
+        for w in std::mem::take(&mut chat.warnings) {
+            self.notice(chat, w, None);
         }
-        if unusable_rules(self.tools.root()) {
-            (self.log)("warning: AGENTS.md is not used. It has to be UTF-8 text inside the project, at most 64 KB".into());
-        }
-        let mut ctx =
-            WorkingContext::new(prefix.tokens, SweepPolicy::for_window(self.options.n_ctx));
-        let mut seen: Vec<InContext> = Vec::new();
-        let mut totals = Totals::default();
-
+        self.settle(chat)?;
+        self.make_room(chat)?;
         // Recalled notes go at the end of the user's turn. Putting them in the system
         // prompt would invalidate the cache for everything after it.
-        let recall = self.recall(task, &seen)?;
-        let notes = self.note_recall(&recall, &mut seen);
-        let first = if notes.is_empty() { task.to_owned() } else { format!("{task}\n\n{notes}") };
-        self.add(&mut ctx, Message::new(0, Role::User, first))?;
+        let recall = self.recall(task, &chat.seen)?;
+        let notes = self.note_recall(chat, &recall);
+        let first = if notes.is_empty() { task.to_owned() } else { format!("{task}{}{notes}", chat::NOTES) };
+        self.add(chat, Message::new(0, Role::User, first))?;
+        self.item(Item::User { id: Conversation::item_id(chat.last_turn), text: task.to_owned() });
+        let mut totals = Totals::default();
+        let answer = self.work(chat, &mut totals)?;
+        totals.seconds = start.elapsed().as_secs_f64();
+        Ok(Outcome { answer, totals })
+    }
 
-        // Real tokens per estimated token, learned from the server's counts.
-        let mut scale = 1.0f64;
+    /// Make the history valid for another message, however the last run ended. Every call
+    /// needs a result, and some chat templates want the user and the model to take turns.
+    fn settle(&mut self, chat: &mut Conversation) -> Result<()> {
+        let history: Vec<&Message> = chat.ctx.messages().collect();
+        let Some(last) = history.last() else { return Ok(()) };
+        let done = last.role == Role::Assistant && last.tool_calls.is_none();
+        let asked = history.iter().rposition(|m| m.role == Role::Assistant);
+        let open: Vec<Value> = asked.map_or(vec![], |at| {
+            let calls = history[at].tool_calls.as_ref().and_then(Value::as_array);
+            let results = history[at + 1..].iter().filter(|m| m.role == Role::Tool).count();
+            calls.into_iter().flatten().skip(results).cloned().collect()
+        });
+        for call in open {
+            let mut m = Message::new(0, Role::Tool, format!("{ERROR}not run, because the run ended before"));
+            m.tool = call["function"]["name"].as_str().map(str::to_owned);
+            m.tool_call_id = call["id"].as_str().map(str::to_owned);
+            m.is_error = true;
+            self.add(chat, m)?;
+        }
+        if !done {
+            self.add(chat, Message::new(0, Role::Assistant, NO_REPLY))?;
+        }
+        Ok(())
+    }
+
+    /// Messages and answers are never folded, so a long chat could fill the window for good.
+    /// Then it goes on with only the latest ones.
+    fn make_room(&mut self, chat: &mut Conversation) -> Result<()> {
+        let limit = (self.prompt_limit() as f64 / chat.scale) as usize;
+        let room = limit.saturating_sub(chat.prefix.tokens);
+        let used = |c: &Conversation| c.ctx.tokens() - c.prefix.tokens;
+        if used(chat) <= room / 4 * 3 {
+            return Ok(());
+        }
+        while used(chat) > room / 2 && chat.ctx.emergency_sweep().is_some() {}
+        if used(chat) > room / 2 {
+            chat.replay(self.store, self.options.n_ctx, room / 4)?;
+        }
+        self.notice(chat, "Cleaned up older parts of this chat to make room".into(), None);
+        Ok(())
+    }
+
+    /// Tokens of the window that the reply leaves for the prompt.
+    fn prompt_limit(&self) -> usize {
+        self.options.n_ctx.saturating_sub(self.options.max_output as usize)
+    }
+
+    fn item(&mut self, item: Item) {
+        (self.on_event)(Event::Item { item });
+    }
+
+    fn notice(&mut self, chat: &mut Conversation, text: String, line: Option<String>) {
+        let id = chat.extra_id();
+        self.item(Item::Notice { id, text, line });
+    }
+
+    /// Ask and run tools until there is an answer.
+    fn work(&mut self, chat: &mut Conversation, totals: &mut Totals) -> Result<String> {
         let mut last_calls = (String::new(), 0usize);
         let mut cut_off = 0;
         let mut was_empty = false;
         while totals.steps < self.options.max_steps {
             totals.steps += 1;
-            let limit = self.options.n_ctx.saturating_sub(self.options.max_output as usize);
-            ctx.set_limit((limit as f64 / scale) as usize);
-            if let Some(s) = ctx.maybe_sweep() {
+            let limit = self.prompt_limit();
+            chat.ctx.set_limit((limit as f64 / chat.scale) as usize);
+            if let Some(s) = chat.ctx.maybe_sweep() {
                 totals.sweeps += 1;
-                (self.log)(format!(
-                    "folded {} old outputs, {} tokens removed",
-                    s.folded.len(),
-                    s.tokens_removed
-                ));
+                let n = s.folded.len();
+                self.notice(
+                    chat,
+                    format!("Cleaned up {n} old output{} to make room", if n == 1 { "" } else { "s" }),
+                    Some(format!("folded {n} old outputs, {} tokens removed", s.tokens_removed)),
+                );
             }
-            let full = |c: &WorkingContext| (c.tokens() as f64 * scale) as usize > limit;
-            while full(&ctx) {
-                if ctx.emergency_sweep().is_none() {
+            while (chat.ctx.tokens() as f64 * chat.scale) as usize > limit {
+                if chat.ctx.emergency_sweep().is_none() {
                     bail!("the conversation no longer fits in the {}-token window", self.options.n_ctx);
                 }
                 totals.sweeps += 1;
             }
-            let reply = self.ask(&prefix, &mut ctx, &mut totals)?;
+            let reply = self.ask(chat, totals)?;
             // Some servers report no counts. Zero would halve the estimate.
             if reply.stats.prompt_tokens > 0 {
-                scale = (reply.stats.prompt_tokens as f64 / ctx.tokens().max(1) as f64).clamp(0.5, 3.0);
+                chat.scale = (reply.stats.prompt_tokens as f64 / chat.ctx.tokens().max(1) as f64).clamp(0.5, 3.0);
+                let (prompt, cached) = (reply.stats.prompt_tokens, reply.stats.cached_tokens);
+                (self.on_event)(Event::Usage { prompt, window: self.options.n_ctx as u64, cached });
             }
             totals.prompt_tokens += reply.stats.prompt_tokens;
             totals.cached_tokens += reply.stats.cached_tokens;
@@ -193,13 +268,12 @@ impl Agent<'_> {
                     bail!("the model gave an empty reply twice in a row");
                 }
                 // Some chat templates refuse two user messages in a row, and an empty reply.
-                self.add(&mut ctx, Message::new(0, Role::Assistant, "(no reply)"))?;
-                let nudge = "Your last reply was empty. Call a tool, or say what you did if you are done.";
-                self.add(&mut ctx, Message::new(0, Role::User, nudge))?;
+                self.add(chat, Message::new(0, Role::Assistant, NO_REPLY))?;
+                self.add(chat, Message::new(0, Role::User, chat::WAS_EMPTY))?;
                 continue;
             }
             was_empty = false;
-            self.add_reply(&mut ctx, &reply)?;
+            self.add_reply(chat, &reply)?;
             // Reasoning models can spend the whole limit thinking, and others keep trying to
             // write a file that does not fit.
             cut_off = if reply.truncated { cut_off + 1 } else { 0 };
@@ -209,12 +283,11 @@ impl Agent<'_> {
 
             if reply.calls.is_empty() {
                 if reply.truncated {
-                    (self.log)("the reply was cut off, asking for a shorter one".into());
-                    let nudge = "Your last reply was cut off by the length limit. Think briefly, then call one tool or give your final answer.";
-                    self.add(&mut ctx, Message::new(0, Role::User, nudge))?;
+                    self.notice(chat, "the reply was cut off, asking for a shorter one".into(), None);
+                    self.add(chat, Message::new(0, Role::User, chat::WAS_CUT))?;
                     continue;
                 }
-                return Ok(Outcome { answer: reply.content, totals });
+                return Ok(reply.content);
             }
             let signature: String =
                 reply.calls.iter().map(|c| format!("{}{:?}", c.name, c.args)).collect();
@@ -227,7 +300,14 @@ impl Agent<'_> {
             // folded. Later outputs get what is left, but always enough to show the outcome.
             let mut room = self.options.n_ctx / 4;
             for call in &reply.calls {
-                let result = if reply.truncated {
+                (self.on_event)(Event::status(State::Tool));
+                // Each call before this one has added one turn.
+                let id = Conversation::item_id(chat.last_turn + 1);
+                let item = chat::tool_item(id, &call.name, call.args.as_ref().ok());
+                self.item(Item::Tool(item.clone()));
+                let result = if self.tools.stop.is_set() {
+                    Err(anyhow::anyhow!("not run, because the user stopped"))
+                } else if reply.truncated {
                     // The server may close the JSON of a half-written call, so it can look fine.
                     Err(anyhow::anyhow!(
                         "not run: your reply was cut off at {} tokens. Use smaller steps, such as several short edits",
@@ -236,11 +316,11 @@ impl Agent<'_> {
                 } else if last_calls.1 >= 3 {
                     Err(anyhow::anyhow!("this exact call was already made twice in a row; try something else"))
                 } else {
-                    self.execute(call, room, &mut ctx, &mut seen)
+                    self.execute(call, room, chat)
                 };
                 let (text, is_error) = match result {
                     Ok(t) => (t, false),
-                    Err(e) => (format!("ERROR: {e:#}"), true),
+                    Err(e) => (format!("{ERROR}{e:#}"), true),
                 };
                 // Restored text has to stay exact, and `execute` has checked that it fits.
                 let exact = call.name == "restore_turn" && !is_error;
@@ -248,19 +328,13 @@ impl Agent<'_> {
                 // Redact the ledger's copy before the cut. Half a secret no longer looks like one.
                 let clean = cut(&localforge_memory::scrub::scrub(&text).0);
                 let text = cut(&text);
-                let target = call.args.as_ref().ok().and_then(|a| tools::target(&call.name, a));
-                (self.log)(format!(
-                    "{} {}{}",
-                    call.name,
-                    target.as_deref().unwrap_or(""),
-                    if is_error { " (failed)" } else { "" }
-                ));
+                self.item(Item::Tool(item.finish(&text, is_error)));
                 let mut m = Message::new(0, Role::Tool, text);
-                (m.tool, m.target) = (Some(call.name.clone()), target);
+                (m.tool, m.target) = (Some(call.name.clone()), call.args.as_ref().ok().and_then(|a| tools::target(&call.name, a)));
                 // Restored text counts as its source, so the restore limit applies to it.
                 if call.name == "restore_turn" && !is_error {
                     let turn = call.args.as_ref().ok().and_then(|a| a["turn"].as_i64()).unwrap_or(0);
-                    let t = self.store.turn(&self.session, turn)?;
+                    let t = self.store.turn(&chat.id, turn)?;
                     // A call has no tool or target, so its turn stands for it.
                     let own = t.tool.is_none().then(|| format!("turn {turn}"));
                     (m.tool, m.target) = (t.tool, t.target.or(own));
@@ -268,34 +342,64 @@ impl Agent<'_> {
                 m.is_error = is_error;
                 m.tool_call_id = Some(call.id.clone());
                 // A repeat of visible output becomes a short pointer, so count what was added.
-                let before = ctx.tokens();
-                self.add_as(&mut ctx, m, Some(&clean))?;
-                room = room.saturating_sub(ctx.tokens() - before);
+                let before = chat.ctx.tokens();
+                self.add_as(chat, m, Some(&clean))?;
+                room = room.saturating_sub(chat.ctx.tokens() - before);
             }
+            self.tools.stop.check()?;
         }
         bail!("stopped after {} steps without finishing", self.options.max_steps)
     }
 
     /// Ask the model, and get past the failures that need not end a run.
-    fn ask(&mut self, prefix: &Prefix, ctx: &mut WorkingContext, totals: &mut Totals) -> Result<Reply> {
-        let o = &self.options;
-        let (mut retries, mut temperature) = (0, o.temperature);
+    fn ask(&mut self, chat: &mut Conversation, totals: &mut Totals) -> Result<Reply> {
+        let (mut retries, mut temperature) = (0, self.options.temperature);
         loop {
-            let messages = render(&prefix.system, ctx);
-            let error = match self.client.chat(&o.model, &messages, &prefix.tools, o.max_output, temperature) {
+            (self.on_event)(Event::status(State::Reading));
+            let messages = render(&chat.prefix.system, &chat.ctx);
+            let request = Request {
+                model: &self.options.model,
+                messages: &messages,
+                tools: &chat.prefix.tools,
+                max_tokens: self.options.max_output,
+                temperature,
+            };
+            let (mut partial, mut writing) = (String::new(), false);
+            let on_event = &mut self.on_event;
+            let result = self.client.chat(&request, &self.tools.stop, &mut |piece| {
+                if !std::mem::replace(&mut writing, true) {
+                    on_event(Event::status(State::Writing));
+                }
+                if let Piece::Text(text) = piece {
+                    partial += text;
+                    on_event(Event::Delta { text: text.to_owned() });
+                }
+            });
+            let error = match result {
                 Ok(reply) => return Ok(reply),
                 Err(e) => e,
             };
-            let Some(e) = error.downcast_ref::<ServerError>() else { return Err(error) };
-            if e.is_too_long() && ctx.emergency_sweep().is_some() {
+            let (status, too_long) = error.downcast_ref::<ServerError>().map_or((0, false), |e| (e.status, e.is_too_long()));
+            let folded = too_long && chat.ctx.emergency_sweep().is_some();
+            let again = folded || status >= 500 && retries < 2;
+            let partial = partial.trim();
+            if !partial.is_empty() {
+                // The user has seen this text. The model only gets it if the run ends here.
+                let id = if again { chat.extra_id() } else {
+                    self.add(chat, Message::new(0, Role::Assistant, partial))?;
+                    Conversation::item_id(chat.last_turn)
+                };
+                self.item(Item::Text { id, text: partial.to_owned() });
+            }
+            if folded {
                 totals.sweeps += 1;
-                (self.log)("the prompt was too long for the server, folded old output".into());
-            } else if e.status >= 500 && retries < 2 {
+                self.notice(chat, "the prompt was too long for the server, folded old output".into(), None);
+            } else if again {
                 retries += 1;
                 // Usually a tool call the server could not parse. The same settings can give
                 // the same broken call again, so allow more variation.
                 temperature = temperature.max(0.6);
-                (self.log)(format!("server error {}, trying again", e.status));
+                self.notice(chat, format!("server error {status}, trying again"), None);
             } else {
                 return Err(error);
             }
@@ -303,18 +407,18 @@ impl Agent<'_> {
     }
 
     /// Write a message to the ledger first, then show it to the model.
-    fn add(&mut self, ctx: &mut WorkingContext, m: Message) -> Result<()> {
-        self.add_as(ctx, m, None)
+    fn add(&mut self, chat: &mut Conversation, m: Message) -> Result<()> {
+        self.add_as(chat, m, None)
     }
 
     /// The same, with other text for the ledger.
-    fn add_as(&mut self, ctx: &mut WorkingContext, mut m: Message, ledger: Option<&str>) -> Result<()> {
+    fn add_as(&mut self, chat: &mut Conversation, mut m: Message, ledger: Option<&str>) -> Result<()> {
         let full = match &m.tool_calls {
             Some(c) => format!("{}\n{}", m.content, redacted(c.clone())),
             None => m.content.clone(),
         };
         m.turn = self.store.append_turn(
-            &self.session,
+            &chat.id,
             &TurnDraft {
                 role: m.role.as_str(),
                 tool: m.tool.as_deref(),
@@ -323,11 +427,12 @@ impl Agent<'_> {
                 is_error: m.is_error,
             },
         )?;
-        ctx.push(m);
+        chat.last_turn = m.turn;
+        chat.ctx.push(m);
         Ok(())
     }
 
-    fn add_reply(&mut self, ctx: &mut WorkingContext, reply: &Reply) -> Result<()> {
+    fn add_reply(&mut self, chat: &mut Conversation, reply: &Reply) -> Result<()> {
         let mut m = Message::new(0, Role::Assistant, reply.content.clone());
         // Send back the ids we answer to, even when the server left them empty.
         m.tool_calls = reply.raw_calls.clone().map(|mut raw| {
@@ -343,11 +448,16 @@ impl Agent<'_> {
             }
             raw
         });
-        self.add(ctx, m)
+        self.add(chat, m)?;
+        let text = reply.content.trim();
+        if !text.is_empty() {
+            self.item(Item::Text { id: Conversation::item_id(chat.last_turn), text: text.to_owned() });
+        }
+        Ok(())
     }
 
     /// `room` is how many tokens this step may still add.
-    fn execute(&mut self, call: &ToolCall, room: usize, ctx: &mut WorkingContext, seen: &mut Vec<InContext>) -> Result<String> {
+    fn execute(&mut self, call: &ToolCall, room: usize, chat: &mut Conversation) -> Result<String> {
         let args = call.args.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         if let Some(result) = self.tools.run(&call.name, args) {
             return result;
@@ -355,20 +465,21 @@ impl Agent<'_> {
         match call.name.as_str() {
             "memory_recall" => {
                 // Notes that were folded away are no longer in front of the model.
-                seen.retain(|n| {
+                let ctx = &chat.ctx;
+                chat.seen.retain(|n| {
                     let shown = quoted(&n.content);
                     ctx.messages().any(|m| m.content.contains(&shown))
                 });
-                let recall = self.recall(tools::arg(args, "query")?, seen)?;
-                let text = self.note_recall(&recall, seen);
-                Ok(if text.is_empty() { "[nothing new in memory]".into() } else { text })
+                let recall = self.recall(tools::arg(args, "query")?, &chat.seen)?;
+                let text = self.note_recall(chat, &recall);
+                Ok(if text.is_empty() { "[nothing new in memory]".into() } else { format!("{}{text}", chat::NOTES.trim_start()) })
             }
             "code_query" => crate::code::query(self.store, &self.project, self.tools.root(), args),
-            "memory_save" => self.save(args),
+            "memory_save" => self.save(args, &chat.id),
             "restore_turn" => {
                 let turn = args["turn"].as_i64().context("missing number argument 'turn'")?;
-                let t = self.store.turn(&self.session, turn)?;
-                let text = if let Some(text) = ctx.original(turn) {
+                let t = self.store.turn(&chat.id, turn)?;
+                let text = if let Some(text) = chat.ctx.original(turn) {
                     text.to_owned()
                 } else if t.content.contains("[REDACTED]") {
                     format!("{}\n[parts that looked like secrets were removed, so read the file again before editing it]", t.content)
@@ -385,8 +496,8 @@ impl Agent<'_> {
                     fits(room),
                     "the other calls in this step left too little room for the exact text; call restore_turn({turn}) again on its own"
                 );
-                if ctx.note_restore(turn) {
-                    (self.log)(format!("output of turn {turn} is needed often, keeping it from now on"));
+                if chat.ctx.note_restore(turn) {
+                    self.notice(chat, format!("output of turn {turn} is needed often, keeping it from now on"), None);
                 }
                 Ok(text)
             }
@@ -394,7 +505,7 @@ impl Agent<'_> {
         }
     }
 
-    fn save(&mut self, args: &Value) -> Result<String> {
+    fn save(&mut self, args: &Value, session: &str) -> Result<String> {
         let kind = match tools::arg(args, "kind")? {
             "fact" => AtomKind::Fact,
             "process" => AtomKind::Process,
@@ -414,7 +525,7 @@ impl Agent<'_> {
             content: tools::arg(args, "content")?.to_owned(),
             trust: Trust::AgentInferred,
             anchors,
-            source_session: Some(self.session.clone()),
+            source_session: Some(session.to_owned()),
             source_turns: vec![],
         };
         let id = self.store.record(&draft, self.embedder)?;
@@ -435,20 +546,21 @@ impl Agent<'_> {
         Ok(self.store.recall(query, &scopes, seen, root, self.embedder, &RecallOptions::default())?)
     }
 
-    fn note_recall(&mut self, r: &Recall, seen: &mut Vec<InContext>) -> String {
+    /// The notes to show the model, one per line.
+    fn note_recall(&mut self, chat: &mut Conversation, r: &Recall) -> String {
         if !r.stale.is_empty() {
-            (self.log)(format!("{} note(s) skipped because their files changed", r.stale.len()));
+            self.notice(chat, format!("{} note(s) skipped because their files changed", r.stale.len()), None);
         }
         if r.selected.is_empty() {
             return String::new();
         }
-        seen.extend(r.selected.iter().map(InContext::from));
+        chat.seen.extend(r.selected.iter().map(InContext::from));
         let lines: Vec<String> = r
             .selected
             .iter()
             .map(|a| format!("- ({:?}, {:?}) {}", a.kind, a.trust, quoted(&a.content)))
             .collect();
-        format!("[Notes from earlier sessions]\n{}", lines.join("\n"))
+        lines.join("\n")
     }
 }
 
@@ -462,12 +574,16 @@ pub(crate) mod tests {
 
     /// Serves canned replies and keeps every request it saw.
     pub(crate) fn fake_server(replies: Vec<Value>) -> (Client, Arc<Mutex<Vec<Value>>>) {
+        serve(replies.iter().map(|r| (r["status"].as_u64().unwrap_or(200), "application/json", r.to_string())).collect())
+    }
+
+    fn serve(replies: Vec<(u64, &'static str, String)>) -> (Client, Arc<Mutex<Vec<Value>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         std::thread::spawn(move || {
-            for reply in replies {
+            for (status, kind, text) in replies {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let (mut len, mut line) = (0usize, String::new());
@@ -480,12 +596,16 @@ pub(crate) mod tests {
                 let mut body = vec![0; len];
                 r.read_exact(&mut body).unwrap();
                 log.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
-                let text = reply.to_string();
-                let status = reply["status"].as_u64().unwrap_or(200);
-                write!(s, "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}", text.len()).unwrap();
+                // The client may have seen enough and close the connection first.
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{text}", text.len());
             }
         });
         (Client::new(&url, None, false).unwrap(), seen)
+    }
+
+    /// Sends these bodies as streams, one per request, and keeps the requests.
+    pub(crate) fn fake_stream(bodies: Vec<String>) -> (Client, Arc<Mutex<Vec<Value>>>) {
+        serve(bodies.into_iter().map(|b| (200, "text/event-stream", b)).collect())
     }
 
     pub(crate) fn calls(name: &str, args: Value) -> Value {
@@ -513,11 +633,10 @@ pub(crate) mod tests {
             embedder: &embedder,
             tools: &mut tools,
             project: "p".into(),
-            session: "s".into(),
             options: Options { model: "m".into(), n_ctx, max_steps, max_output: 512, temperature: 0.0 },
-            log: Box::new(|_| {}),
+            on_event: Box::new(|_| {}),
         }
-        .run("make the greeting say goodbye");
+        .run(&mut Conversation::new("s", dir, n_ctx), "make the greeting say goodbye");
         let seen = seen.lock().unwrap().clone();
         (out, seen)
     }
@@ -709,11 +828,11 @@ pub(crate) mod tests {
             let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(out.path()).output().unwrap();
             assert!(made.status.success());
         }
-        assert!(!build_prefix(dir.path()).system.contains("OUTSIDE"));
+        assert!(!build_prefix(dir.path()).0.system.contains("OUTSIDE"));
         #[cfg(windows)]
         std::fs::write(dir.path().join("AGENTS.md"), "use tabs").unwrap();
         #[cfg(windows)]
-        assert!(build_prefix(dir.path()).system.contains("use tabs"));
+        assert!(build_prefix(dir.path()).0.system.contains("use tabs"));
     }
 }
 
@@ -765,11 +884,10 @@ mod long_session_tests {
             embedder: &HashEmbedder::new(256),
             tools: &mut Tools::new(dir, Box::new(|_| true)).unwrap(),
             project: "p".into(),
-            session: "s".into(),
             options: Options { model: "m".into(), n_ctx, max_steps: 60, max_output: 4096, temperature: 0.0 },
-            log: Box::new(|_| {}),
+            on_event: Box::new(|_| {}),
         }
-        .run("qqq");
+        .run(&mut Conversation::new("s", dir, n_ctx), "qqq");
         (out, rx.try_iter().collect())
     }
 
@@ -1057,5 +1175,344 @@ mod long_session_tests {
             let least = sent[6..].iter().map(full).min().unwrap();
             assert!(least >= 6, "{n_ctx}: only {least} full outputs left");
         }
+    }
+}
+
+/// The agent as the desktop app uses it: events, a stop, and more than one message.
+#[cfg(test)]
+mod app_tests {
+    use super::tests::{calls, fake_server, fake_stream, says};
+    use super::*;
+    use crate::approval::Approvals;
+    use crate::event::{ToolItem, ToolState};
+    use crate::stop::{Stop, Stopped};
+    use localforge_memory::embed::HashEmbedder;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct App {
+        dir: tempfile::TempDir,
+        store: Store,
+        chat: Conversation,
+        stop: Stop,
+        n_ctx: usize,
+    }
+
+    impl App {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::in_memory(&HashEmbedder::new(256)).unwrap();
+            let chat = Conversation::new("s", dir.path(), 32_768);
+            Self { dir, store, chat, stop: Stop::default(), n_ctx: 32_768 }
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.dir.path().join(name), text).unwrap();
+        }
+
+        /// Send a message. `on_event` sees every event and may stop the run.
+        fn send(&mut self, client: &Client, text: &str, mut on_event: impl FnMut(&Event, &Stop) + 'static) -> (Result<Outcome>, Vec<Event>) {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let (log, stop) = (seen.clone(), self.stop.clone());
+            let mut tools = Tools::new(self.dir.path(), Box::new(|_| true)).unwrap();
+            tools.stop = self.stop.clone();
+            let out = Agent {
+                client,
+                store: &mut self.store,
+                embedder: &HashEmbedder::new(256),
+                tools: &mut tools,
+                project: "p".into(),
+                options: Options { model: "m".into(), n_ctx: self.n_ctx, max_steps: 9, max_output: 512, temperature: 0.0 },
+                on_event: Box::new(move |e| {
+                    on_event(&e, &stop);
+                    log.borrow_mut().push(e);
+                }),
+            }
+            .run(&mut self.chat, text);
+            self.stop = Stop::default();
+            let events = seen.borrow().clone();
+            (out, events)
+        }
+
+        /// Whether a chat template would take the messages: turns alternate, and each call
+        /// has one result.
+        fn check_history(messages: &Value) {
+            let mut open: Vec<&Value> = vec![];
+            let mut last = "system";
+            for m in &messages.as_array().unwrap()[1..] {
+                let role = m["role"].as_str().unwrap();
+                if role == "tool" {
+                    assert_eq!(open.remove(0), &m["tool_call_id"], "{messages}");
+                    last = role;
+                    continue;
+                }
+                assert!(open.is_empty(), "a call without a result: {messages}");
+                assert!(role != last, "two messages of the {role} in a row: {messages}");
+                open = m["tool_calls"].as_array().into_iter().flatten().map(|c| &c["id"]).collect();
+                last = role;
+            }
+        }
+    }
+
+    fn delta(delta: Value, finish: Value) -> String {
+        format!("data: {}\n\n", json!({"choices": [{"delta": delta, "finish_reason": finish}]}))
+    }
+
+    fn items(events: &[Event]) -> Vec<Item> {
+        events.iter().filter_map(|e| if let Event::Item { item } = e { Some(item.clone()) } else { None }).collect()
+    }
+
+    fn tool(events: &[Event], state: ToolState) -> ToolItem {
+        let found = items(events).into_iter().find_map(|i| match i {
+            Item::Tool(t) if t.state == state => Some(t),
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("no such call in {events:?}"))
+    }
+
+    /// The app keeps these between runs, and each run has a thread of its own.
+    #[test]
+    fn what_outlives_a_run_can_move_between_threads() {
+        fn check<T: Send>() {}
+        check::<(Conversation, Store, crate::server::Server, Client, Approvals, Stop, Event)>();
+    }
+
+    #[test]
+    fn a_run_is_told_in_events_and_reads_the_same_later() {
+        let mut app = App::new();
+        app.write("g.txt", "hello\nworld\nDB_PASSWORD=hunter2hunter2\n");
+        let edit = json!({"path": "g.txt", "search": "hello\nworld", "replace": "goodbye\nworld"}).to_string();
+        let call = |name: &str, args: &str| json!({"tool_calls": [{"index": 0, "id": "c", "function": {"name": name, "arguments": args}}]});
+        let usage = "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 700}, \"timings\": {\"cache_n\": 600}}\n\ndata: [DONE]\n\n";
+        let (client, reqs) = fake_stream(vec![
+            [delta(json!({"content": "I will "}), json!(null)), delta(json!({"content": "edit"}), json!(null)),
+                delta(call("edit_file", &edit), json!("tool_calls")), usage.into()].concat(),
+            [delta(call("read_file", "{\"path\": \"g.txt\"}"), json!("tool_calls")), usage.into()].concat(),
+            [delta(call("read_file", "{\"path\": \"none.txt\"}"), json!("tool_calls")), usage.into()].concat(),
+            [delta(json!({"content": "All done."}), json!("stop")), usage.into()].concat(),
+        ]);
+        let (out, events) = app.send(&client, "say goodbye\nplease", |_, _| {});
+        let out = out.unwrap();
+        assert_eq!((out.answer.as_str(), out.totals.steps, out.totals.cached_tokens), ("All done.", 4, 2400));
+        assert!(out.totals.seconds > 0.0);
+        let first = reqs.lock().unwrap()[0].clone();
+        assert!(first["stream"] == true && first["stream_options"]["include_usage"] == true);
+
+        let told: Vec<String> = events.iter().take(11).map(|e| match e {
+            Event::Item { item: Item::Tool(t) } => format!("{} {} {} {:?}", t.id, t.tool, t.target, t.state),
+            Event::Item { item: Item::User { id, text } | Item::Text { id, text } } => format!("{id} {text}"),
+            Event::Status { state, .. } => format!("{state:?}"),
+            Event::Delta { text } => format!("+{text}"),
+            other => format!("{other:?}"),
+        }).collect();
+        assert_eq!(told, ["t1 say goodbye\nplease", "Reading", "Writing", "+I will ", "+edit",
+            "Usage { prompt: 700, window: 32768, cached: 600 }", "t2 I will edit", "Tool",
+            "t3 edit_file g.txt Running", "t3 edit_file g.txt Done", "Reading"]);
+        let diff: Vec<String> = tool(&events, ToolState::Running).diff.unwrap().iter().map(|l| format!("{}{}", l.kind, l.text)).collect();
+        assert_eq!(diff, ["-hello", "+goodbye", " world"]);
+        let failed = tool(&events, ToolState::Failed);
+        assert!(failed.target == "none.txt" && failed.output.starts_with("file not found"), "{failed:?}");
+
+        // From the ledger it is the same, except for the secret.
+        let shown = chat::load(&app.store, "s").unwrap();
+        let live: Vec<Item> = items(&events).into_iter().filter(|i| !matches!(i, Item::Tool(t) if t.state == ToolState::Running)).collect();
+        let text = json!(live).to_string();
+        assert!(text.contains("hunter2hunter2") && !json!(shown.items).to_string().contains("hunter2"));
+        assert_eq!(json!(shown.items), serde_json::from_str::<Value>(&text.replace("hunter2hunter2", "[REDACTED]")).unwrap());
+        let list = chat::list(&app.store).unwrap();
+        assert_eq!((list.len(), list[0].id.as_str(), list[0].title.as_str(), shown.title.as_str()), (1, "s", "say goodbye", "say goodbye"));
+        assert!(list[0].updated > 1_600_000_000_000);
+        assert!(chat::load(&app.store, "x").is_err());
+    }
+
+    #[test]
+    fn a_second_message_only_adds_to_the_prompt() {
+        let mut app = App::new();
+        app.write("a.txt", "one");
+        let (client, reqs) = fake_server(vec![calls("read_file", json!({"path": "a.txt"})), says("It says one."), says("Yes.")]);
+        assert_eq!(app.send(&client, "what is in a.txt?", |_, _| {}).0.unwrap().answer, "It says one.");
+        app.write("AGENTS.md", "new rules must not change the prompt of an open chat");
+        assert_eq!(app.send(&client, "are you sure?", |_, _| {}).0.unwrap().answer, "Yes.");
+        let reqs = reqs.lock().unwrap();
+        let (a, b) = (reqs[1]["messages"].as_array().unwrap(), reqs[2]["messages"].as_array().unwrap());
+        assert_eq!(a[..], b[..a.len()]);
+        assert_eq!((b.len(), &b[a.len() + 1]["content"]), (a.len() + 2, &json!("are you sure?")));
+        App::check_history(&reqs[2]["messages"]);
+        assert_eq!(chat::list(&app.store).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_stop_keeps_what_was_said_and_done() {
+        let ask = |list: Vec<(&str, Value)>| {
+            let mut reply = calls("", json!({}));
+            let list = list.iter().enumerate().map(|(i, (name, args))| {
+                json!({"id": format!("c{i}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}})
+            });
+            reply["choices"][0]["message"]["tool_calls"] = list.collect();
+            reply
+        };
+        // While the reply arrives.
+        let mut app = App::new();
+        let text: String = (0..50).map(|i| delta(json!({"content": format!("word{i} ")}), json!(null))).collect();
+        let (client, _) = fake_stream(vec![text]);
+        let (out, events) = app.send(&client, "talk", |e, stop| if matches!(e, Event::Delta { text } if text == "word3 ") { stop.set() });
+        assert!(out.is_err_and(|e| e.is::<Stopped>()));
+        let Some(Item::Text { id, text }) = items(&events).pop() else { panic!("{events:?}") };
+        assert!(id == "t2" && text.starts_with("word0 ") && text.contains("word3"));
+        assert_eq!(app.store.turn("s", 2).unwrap().content, text);
+        let (client, reqs) = fake_server(vec![says("ok")]);
+        app.send(&client, "go on", |_, _| {}).0.unwrap();
+        App::check_history(&reqs.lock().unwrap()[0]["messages"]);
+        assert_eq!(reqs.lock().unwrap()[0]["messages"][2]["content"], text);
+
+        // Before the first word, and between two calls.
+        for (tool_runs, turns) in [(false, 2), (true, 6)] {
+            let mut app = App::new();
+            let step = ask(vec![("list_files", json!({})), ("edit_file", json!({"path": "n.txt", "search": "", "replace": "x"}))]);
+            let (client, _) = fake_server(vec![step]);
+            let (out, events) = app.send(&client, "work", move |e, stop| {
+                let at_call = matches!(e, Event::Item { item: Item::Tool(t) } if t.state == ToolState::Done);
+                if at_call || !tool_runs && *e == Event::status(State::Reading) {
+                    stop.set();
+                }
+            });
+            assert!(out.is_err_and(|e| e.is::<Stopped>()) && !app.dir.path().join("n.txt").exists());
+            if tool_runs {
+                assert_eq!((tool(&events, ToolState::Failed).id.as_str(), tool(&events, ToolState::Done).id.as_str()), ("t4", "t3"));
+            }
+            let (client, reqs) = fake_server(vec![says("ok")]);
+            app.send(&client, "go on", |_, _| {}).0.unwrap();
+            App::check_history(&reqs.lock().unwrap()[0]["messages"]);
+            // The user, then the calls and results, then a word that there was no answer.
+            assert_eq!(app.store.turn("s", turns).unwrap().role, if tool_runs { "user" } else { "assistant" });
+            // Nothing the agent added for the template is shown.
+            assert!(!json!(chat::load(&app.store, "s").unwrap()).to_string().contains(NO_REPLY));
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_an_approval() {
+        let mut app = App::new();
+        let (client, _) = fake_server(vec![calls("run_command", json!({"command": "echo x > ran.txt"}))]);
+        let (stop, events) = (Stop::default(), Rc::new(RefCell::new(Vec::new())));
+        let (flag, log) = (stop.clone(), events.clone());
+        let approver = Approvals::default().approver(stop.clone(), move |e| {
+            if matches!(e, Event::Ask { .. }) {
+                flag.set();
+            }
+            log.borrow_mut().push(e);
+        });
+        let mut tools = Tools::new(app.dir.path(), approver).unwrap();
+        tools.stop = stop;
+        let out = Agent {
+            client: &client,
+            store: &mut app.store,
+            embedder: &HashEmbedder::new(256),
+            tools: &mut tools,
+            project: "p".into(),
+            options: Options { model: "m".into(), n_ctx: 32_768, max_steps: 9, max_output: 512, temperature: 0.0 },
+            on_event: Box::new(|_| {}),
+        }
+        .run(&mut app.chat, "run it");
+        assert_eq!(Event::ending(&out), Event::Stopped);
+        assert!(events.borrow().contains(&Event::Answered { ask: 1, allow: false }));
+        assert!(!app.dir.path().join("ran.txt").exists());
+        assert_eq!(app.store.turn("s", 3).unwrap().content, "ERROR: stopped by the user");
+    }
+
+    #[test]
+    fn a_reply_that_breaks_off_is_kept_and_a_server_error_is_retried() {
+        let mut app = App::new();
+        let half = delta(json!({"content": "half an ans"}), json!(null));
+        let failed = "data: {\"error\": {\"code\": 500, \"message\": \"cannot parse\"}}\n\n";
+        let (client, reqs) = fake_stream(vec![format!("{half}{failed}"), half.clone(), delta(json!({"content": "whole"}), json!("stop"))]);
+        let (out, events) = app.send(&client, "talk", |_, _| {});
+        assert!(out.unwrap_err().to_string().contains("broke off"));
+        let texts: Vec<Item> = items(&events);
+        assert!(matches!(&texts[1], Item::Text { id, .. } if id.starts_with('n')), "{texts:?}");
+        assert!(matches!(&texts[2], Item::Notice { text, .. } if text.contains("trying again")));
+        assert!(matches!(&texts[3], Item::Text { id, .. } if id == "t2"));
+        assert_eq!(app.send(&client, "again", |_, _| {}).0.unwrap().answer, "whole");
+        let reqs = reqs.lock().unwrap();
+        assert_eq!(reqs[1]["messages"].as_array().unwrap().len(), 2, "the first half must not be in the second try");
+        assert_eq!(reqs[2]["messages"][2]["content"], "half an ans");
+        App::check_history(&reqs[2]["messages"]);
+    }
+
+    #[test]
+    fn calls_that_were_never_answered_do_not_break_the_next_message() {
+        let mut app = App::new();
+        let mut cut = calls("list_files", json!({}));
+        cut["choices"][0]["finish_reason"] = json!("length");
+        let (client, reqs) = fake_server(vec![cut.clone(), cut.clone(), cut, says("ok")]);
+        assert!(app.send(&client, "work", |_, _| {}).0.is_err());
+        app.send(&client, "again", |_, _| {}).0.unwrap();
+        App::check_history(&reqs.lock().unwrap()[3]["messages"]);
+    }
+
+    #[test]
+    fn an_earlier_chat_goes_on_with_its_messages_and_answers() {
+        let mut app = App::new();
+        app.write("a.txt", "TOOL OUTPUT");
+        let mut cut = says("a start that was cut");
+        cut["choices"][0]["finish_reason"] = json!("length");
+        let note = calls("memory_save", json!({"content": "the greeting is in a.txt", "kind": "fact"}));
+        let (client, _) = fake_server(vec![note, calls("read_file", json!({"path": "a.txt"})), cut, says("first answer"), says("second answer")]);
+        app.send(&client, "first question", |_, _| {}).0.unwrap();
+        app.send(&client, "where is the greeting?", |_, _| {}).0.unwrap();
+        assert!(app.store.turns("s").unwrap().iter().any(|t| t.content.contains(chat::NOTES)), "the test needs a note");
+
+        app.chat = Conversation::open(&app.store, "s", app.dir.path(), app.n_ctx).unwrap();
+        let (client, reqs) = fake_server(vec![says("third answer")]);
+        let (_, events) = app.send(&client, "third question", |_, _| {});
+        let reqs = reqs.lock().unwrap();
+        App::check_history(&reqs[0]["messages"]);
+        let m: Vec<&str> = reqs[0]["messages"].as_array().unwrap()[1..].iter().map(|m| m["content"].as_str().unwrap()).collect();
+        assert!(m[0].starts_with("[This chat was continued later.") && m[0].ends_with("\n\nfirst question"), "{}", m[0]);
+        assert_eq!(m[1..], ["first answer", "where is the greeting?", "second answer", "third question"]);
+        // New items must not take the ids of old ones.
+        let old = json!(chat::load(&app.store, "s").unwrap().items);
+        let new = json!(items(&events));
+        assert_eq!(new[0]["id"], old[old.as_array().unwrap().len() - 2]["id"]);
+        // What is shown has no notes, and nothing that the agent said for itself.
+        assert!(!old.to_string().contains("Notes from") && !old.to_string().contains("cut off by"), "{old}");
+        assert!(Conversation::open(&app.store, "nope", app.dir.path(), app.n_ctx).is_err());
+    }
+
+    #[test]
+    fn a_long_chat_never_gets_stuck() {
+        let mut app = App::new();
+        app.n_ctx = 8192;
+        app.chat = Conversation::new("s", app.dir.path(), app.n_ctx);
+        let long = |i: usize| format!("answer {i} {}", "with many words in it ".repeat(150));
+        let mut cleaned = 0;
+        for i in 0..20 {
+            let mut reply = says(&long(i));
+            reply["usage"] = json!(null);
+            let (client, reqs) = fake_server(vec![reply]);
+            let (out, events) = app.send(&client, &format!("question {i}"), |_, _| {});
+            out.unwrap();
+            cleaned += items(&events).iter().filter(|i| matches!(i, Item::Notice { .. })).count();
+            let sent = &reqs.lock().unwrap()[0]["messages"];
+            App::check_history(sent);
+            assert!(estimate_tokens(&sent.to_string()) < 8192 - 512);
+        }
+        assert!((1..10).contains(&cleaned), "{cleaned}");
+        // A chat that is opened again takes at most a quarter of the window.
+        let chat = Conversation::open(&app.store, "s", app.dir.path(), app.n_ctx).unwrap();
+        let used = chat.ctx.tokens() - chat.prefix.tokens;
+        assert!((800..=8192 / 4 + 60).contains(&used), "{used}");
+        assert!(chat.ctx.messages().last().unwrap().content.starts_with("answer 19"));
+    }
+
+    #[test]
+    fn a_call_with_a_secret_is_still_shown_as_a_call() {
+        let mut app = App::new();
+        let args = json!({"path": "c.json", "search": "", "replace": "x", "password": "correcthorsebattery"});
+        let (client, _) = fake_server(vec![calls("edit_file", args), says("done")]);
+        app.send(&client, "work", |_, _| {}).0.unwrap();
+        let shown = json!(chat::load(&app.store, "s").unwrap().items);
+        assert_eq!((shown.as_array().unwrap().len(), &shown[1]["tool"], &shown[1]["target"]), (3, &json!("edit_file"), &json!("c.json")), "{shown}");
+        assert!(!shown.to_string().contains("correcthorse"));
     }
 }
