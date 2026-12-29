@@ -1030,6 +1030,23 @@ mod long_session_tests {
     }
 
     #[test]
+    fn a_restored_call_is_redacted_like_the_call_itself() {
+        let (dir, mut store) = setup(0, 0);
+        let env = |n: usize| format!("{}DB_PASSWORD=correcthorsebattery\n", format!("SETTING_{n}=on\n").repeat(400));
+        let (_, sent) = scripted(dir.path(), &mut store, 16_384, 1.0, move |n, _| match n {
+            0..8 => Some(("edit_file", json!({"path": format!("{n}.env"), "search": "", "replace": env(n)}))),
+            8 => Some(("restore_turn", json!({"turn": 2}))),
+            _ => None,
+        });
+        let last = sent.last().unwrap();
+        assert!(last[2].to_string().contains("restore_turn(2)"), "the test needs a call that was folded");
+        assert!(text(&last[19]).contains("correcthorse"), "the model must get the text as it was");
+        for turn in 1..=20 {
+            assert!(!store.turn("s", turn).unwrap().content.contains("correcthorse"), "turn {turn} holds the password");
+        }
+    }
+
+    #[test]
     fn planned_sweeps_come_before_emergency_sweeps() {
         for (n_ctx, ratio, bytes) in [(16_384, 1.15, 2500), (32_768, 1.3, 4500)] {
             let (dir, mut store) = setup(36, bytes);
