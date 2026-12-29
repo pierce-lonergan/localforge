@@ -24,7 +24,26 @@ fn main() -> anyhow::Result<()> {
     if args.first().is_some_and(|a| a == server::GUARD) {
         return server::guard(&args[1..]);
     }
+    if let Err(e) = start() {
+        give_up(&e.to_string());
+    }
+    Ok(())
+}
 
+/// Without a window nobody would see why nothing happens.
+fn give_up(why: &str) -> ! {
+    log::line(&format!("the window did not open: {why}"));
+    let text = format!(
+        "LocalForge could not open its window. Restart the computer and try again. If that does not help, \
+         install the Microsoft Edge WebView2 Runtime again.\n\n{why}"
+    );
+    // On this thread the end of the failed window would close the message at once.
+    let message = || rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("LocalForge").set_description(text).show();
+    std::thread::scope(|s| s.spawn(message).join().ok());
+    std::process::exit(1)
+}
+
+fn start() -> anyhow::Result<()> {
     let dir = data::data_dir()?;
     let app = tauri::Builder::default()
         // Must be the first plugin, so that a second copy ends before it does anything.
@@ -38,7 +57,9 @@ fn main() -> anyhow::Result<()> {
             let core = Arc::new(Core::new(&dir, Box::new(move |event| {
                 let _ = handle.emit(CHANNEL, event);
             })));
-            window::open(app, &dir, core.settings().theme)?;
+            if let Err(e) = window::open(app, &dir, core.settings().theme) {
+                give_up(&e.to_string());
+            }
             app.manage(Updates::start(app.handle().clone(), core.clone()));
             app.manage(core);
             Ok(())
