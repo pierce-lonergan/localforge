@@ -240,9 +240,12 @@ impl Agent<'_> {
                     Ok(t) => (t, false),
                     Err(e) => (format!("ERROR: {e:#}"), true),
                 };
+                // Restored text has to stay exact, and `execute` has checked that it fits.
+                let exact = call.name == "restore_turn" && !is_error;
+                let cut = |s: &str| if exact { s.to_owned() } else { tools::shorten(s, room.max(LEAST_ROOM)) };
                 // Redact the ledger's copy before the cut. Half a secret no longer looks like one.
-                let clean = tools::shorten(&localforge_memory::scrub::scrub(&text).0, room.max(LEAST_ROOM));
-                let text = tools::shorten(&text, room.max(LEAST_ROOM));
+                let clean = cut(&localforge_memory::scrub::scrub(&text).0);
+                let text = cut(&text);
                 let target = call.args.as_ref().ok().and_then(|a| tools::target(&call.name, a));
                 (self.log)(format!(
                     "{} {}{}",
@@ -365,10 +368,14 @@ impl Agent<'_> {
                 } else {
                     t.content
                 };
-                // The text is promised to be exact, so do not let earlier calls cut it.
-                let first = room == self.options.n_ctx / 4;
+                // The text is promised to be exact, so it is shown whole or not at all.
+                let fits = |room: usize| estimate_tokens(&text) <= room.max(LEAST_ROOM);
                 ensure!(
-                    first || estimate_tokens(&text) <= room.max(LEAST_ROOM),
+                    fits(self.options.n_ctx / 4),
+                    "the text is too long to show again at once; use read_file with 'start' and 'end' to read the file in parts"
+                );
+                ensure!(
+                    fits(room),
                     "the other calls in this step left too little room for the exact text; call restore_turn({turn}) again on its own"
                 );
                 if ctx.note_restore(turn) {
@@ -809,6 +816,25 @@ mod long_session_tests {
         assert!(args(2)["replace"].as_str().unwrap().contains("restore_turn(2)"));
         assert_eq!(text(&last[27]).matches("pub fn f0()").count(), 400, "the restored call is not complete");
         assert!(text(&last[29]).starts_with("ERROR") && !dir.path().join("copy.rs").exists(), "a marker was written to a file");
+    }
+
+    #[test]
+    fn a_folded_edit_comes_back_whole() {
+        // The second text is longer than a step may show, so it must not come back in part.
+        for (functions, whole) in [(365, true), (700, false)] {
+            let (dir, mut store) = setup(14, 2500);
+            let code: String = (0..functions).map(|i| format!("def rule_{i:03}(x):\n    return \"{i}\"\n")).collect();
+            let file = code.clone();
+            let (out, sent) = scripted(dir.path(), &mut store, 16_384, 1.0, move |n, m| match n {
+                0 => Some(("edit_file", json!({"path": "rules.py", "search": "", "replace": file}))),
+                _ if m.iter().any(|x| x["tool_calls"].to_string().contains("restore_turn\"")) => None,
+                _ if m[2]["tool_calls"].to_string().contains("[FOLDED") => Some(("restore_turn", json!({"turn": 2}))),
+                _ => read(n - 1),
+            });
+            out.unwrap();
+            let shown = text(sent.last().unwrap().last().unwrap());
+            assert!(if whole { shown == code } else { shown.starts_with("ERROR") && shown.contains("read_file") }, "{shown}");
+        }
     }
 
     #[test]

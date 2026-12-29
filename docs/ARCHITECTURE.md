@@ -31,7 +31,7 @@ Old tool output is counted as dead once it is six steps old. Each step, the dead
 
 If the prompt still does not fit, everything before the latest step is folded, including long arguments of tool calls such as the text of a new file. Short errors, and output the model keeps asking for, go last.
 
-The output of all tool calls in one step shares a quarter of the window. Restored text is never cut for this. If it does not fit, the model is asked to restore it in a step of its own.
+The output of all tool calls in one step shares a quarter of the window. Restored text is never cut for this. If it does not fit, the model is asked to restore it in a step of its own, or to read the file in parts if it is longer than a whole step may show.
 
 A folded message becomes one line with its turn number. The model can call `restore_turn` to get the exact text back. If it does so twice for the same source, the newest output of that source stays until nothing else is left to fold.
 

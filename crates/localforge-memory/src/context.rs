@@ -245,8 +245,8 @@ impl WorkingContext {
         self.limit = limit;
     }
 
-    /// The exact text of a tool message, whether or not it has been folded, or of the calls
-    /// in a message that has.
+    /// The exact text of a tool message, whether or not it has been folded, or of the long
+    /// arguments in a message whose calls have.
     pub fn original(&self, turn: i64) -> Option<&str> {
         let e = self.entries.iter().find(|e| e.msg.turn == turn && (e.msg.role == Role::Tool || e.folded))?;
         Some(e.original.as_deref().unwrap_or(&e.msg.content))
@@ -315,8 +315,8 @@ impl WorkingContext {
         for i in targets {
             let short = short_calls(&self.entries[i].msg, self.policy.min_fold_tokens);
             let e = &mut self.entries[i];
-            if short.is_some() {
-                e.original = std::mem::replace(&mut e.msg.tool_calls, short).map(|c| c.to_string());
+            if let Some((calls, text)) = short {
+                (e.msg.tool_calls, e.original) = (Some(calls), Some(text));
             } else {
                 let stub = stub(&e.msg, &e.hash);
                 e.original = Some(std::mem::replace(&mut e.msg.content, stub));
@@ -335,27 +335,34 @@ impl WorkingContext {
     }
 }
 
-/// The tool calls of a message with long text arguments replaced by a marker, or `None` if
-/// there are none. The arguments stay valid JSON, because chat templates parse them.
-fn short_calls(m: &Message, min_tokens: usize) -> Option<Value> {
+/// The tool calls of a message with long text arguments replaced by a marker, and the text
+/// of those arguments, or `None` if there are none. The arguments stay valid JSON, because
+/// chat templates parse them.
+fn short_calls(m: &Message, min_tokens: usize) -> Option<(Value, String)> {
     let mut calls = m.tool_calls.clone()?;
-    let mut changed = false;
+    let mut long = Vec::new();
     for args in calls.as_array_mut()?.iter_mut().filter_map(|c| c.pointer_mut("/function/arguments")) {
         // Most servers send the arguments as JSON text, some as an object.
         let mut v = args.as_str().map_or(args.clone(), |s| serde_json::from_str(s).unwrap_or_default());
         let mut cut = false;
-        for x in v.as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
+        for (name, x) in v.as_object_mut().into_iter().flatten() {
             let Some(s) = x.as_str().filter(|s| estimate_tokens(s) >= min_tokens) else { continue };
             let n = s.chars().count();
+            long.push((name.clone(), s.to_owned()));
             *x = json!(format!("[FOLDED turn={0} chars={n} -> call restore_turn({0}) for the exact text]", m.turn));
             cut = true;
         }
         if cut {
             *args = if args.is_string() { json!(v.to_string()) } else { v };
-            changed = true;
         }
     }
-    changed.then_some(calls)
+    // Not as JSON, where every quote and line break has a backslash in front.
+    let text = match &long[..] {
+        [] => return None,
+        [(_, s)] => s.clone(),
+        _ => long.iter().map(|(name, s)| format!("[{name}]\n{s}")).collect::<Vec<_>>().join("\n"),
+    };
+    Some((calls, text))
 }
 
 fn key(m: &Message) -> (String, String) {
@@ -490,6 +497,22 @@ mod tests {
         step(&mut ctx, 8, "a", &body(8, 3400));
         folded.extend(ctx.maybe_sweep().unwrap().folded);
         assert_eq!(folded, [1, 5]);
+    }
+
+    #[test]
+    fn a_folded_call_gives_back_its_long_arguments_as_plain_text() {
+        let mut ctx = WorkingContext::new(0, SweepPolicy::for_window(65_536));
+        let long = |n| format!("say \"hi\"\n{}", body(n, 900));
+        let mut m = Message::new(1, Role::Assistant, "");
+        let args = json!({"path": "a.rs", "search": long(1), "replace": long(2)});
+        m.tool_calls = Some(json!([{"function": {"name": "edit_file", "arguments": args.to_string()}}]));
+        ctx.push(m);
+        step(&mut ctx, 1, "a", &body(3, 900));
+        assert_eq!(ctx.emergency_sweep().unwrap().folded, [1]);
+        let text = ctx.original(1).unwrap();
+        for part in [format!("[search]\n{}", long(1)), format!("[replace]\n{}", long(2))] {
+            assert!(text.contains(&part), "{text}");
+        }
     }
 
     fn failing(steps: i64, tokens: usize) -> WorkingContext {
