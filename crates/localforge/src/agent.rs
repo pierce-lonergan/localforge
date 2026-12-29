@@ -161,7 +161,7 @@ impl Agent<'_> {
         self.make_room(chat, estimate_tokens(task))?;
         // Recalled notes go at the end of the user's turn. Putting them in the system
         // prompt would invalidate the cache for everything after it.
-        let recall = self.recall(task, &chat.seen)?;
+        let recall = self.recall(task, chat)?;
         let notes = self.note_recall(chat, &recall);
         let first = if notes.is_empty() { task.to_owned() } else { format!("{task}{}{notes}", chat::NOTES) };
         self.add(chat, Message::new(0, Role::User, first))?;
@@ -467,13 +467,7 @@ impl Agent<'_> {
         }
         match call.name.as_str() {
             "memory_recall" => {
-                // Notes that were folded away are no longer in front of the model.
-                let ctx = &chat.ctx;
-                chat.seen.retain(|n| {
-                    let shown = quoted(&n.content);
-                    ctx.messages().any(|m| m.content.contains(&shown))
-                });
-                let recall = self.recall(tools::arg(args, "query")?, &chat.seen)?;
+                let recall = self.recall(tools::arg(args, "query")?, chat)?;
                 let text = self.note_recall(chat, &recall);
                 Ok(if text.is_empty() { "[nothing new in memory]".into() } else { format!("{}{text}", chat::NOTES.trim_start()) })
             }
@@ -543,10 +537,16 @@ impl Agent<'_> {
         bail!("note {id} already exists but is out of date, because these files changed or are gone: {}. Check them, then save it again with all of them in 'files'. If one is gone, reword the note and leave that file out", stale.join(", "))
     }
 
-    fn recall(&self, query: &str, seen: &[InContext]) -> Result<Recall> {
+    fn recall(&self, query: &str, chat: &mut Conversation) -> Result<Recall> {
+        // Notes that were folded away are no longer in front of the model.
+        let ctx = &chat.ctx;
+        chat.seen.retain(|n| {
+            let shown = quoted(&n.content);
+            ctx.messages().any(|m| m.content.contains(&shown))
+        });
         let scopes = self.store.scopes_for(&self.project)?;
         let root = self.tools.root();
-        Ok(self.store.recall(query, &scopes, seen, root, self.embedder, &RecallOptions::default())?)
+        Ok(self.store.recall(query, &scopes, &chat.seen, root, self.embedder, &RecallOptions::default())?)
     }
 
     /// The notes to show the model, one per line.
@@ -1555,6 +1555,28 @@ mod app_tests {
             assert!(last.to_string().contains(&text), "the new message must be whole");
             assert!(last.as_array().unwrap().len() > 4, "the latest answers must stay");
         }
+    }
+
+    #[test]
+    fn a_folded_note_comes_back_when_a_later_message_is_about_it() {
+        let mut app = App::new();
+        let note = AtomDraft {
+            scope: Scope::Project("p".into()), kind: AtomKind::Process, trust: Trust::UserAuthored,
+            content: format!("zebra deploys: {}", "tag first, then promote both regions. ".repeat(18)),
+            anchors: vec![], source_session: None, source_turns: vec![],
+        };
+        app.store.record(&note, &HashEmbedder::new(256)).unwrap();
+        let recall = calls("memory_recall", json!({"query": "zebra deploys"}));
+        let (client, reqs) = fake_server(vec![recall, says("ok"), says("ok"), says("ok"), says("ok")]);
+        app.send(&client, "look around", |_, _| {}).0.unwrap();
+        let ask = "how do zebra deploys work?";
+        app.send(&client, ask, |_, _| {}).0.unwrap();
+        app.chat.ctx.emergency_sweep().unwrap();
+        for _ in 0..2 {
+            app.send(&client, ask, |_, _| {}).0.unwrap();
+        }
+        let times = |i: usize| reqs.lock().unwrap()[i]["messages"].to_string().matches("zebra deploys: tag first").count();
+        assert_eq!([times(2), times(3), times(4)], [1, 1, 1], "the note must be in view once");
     }
 
     #[test]
