@@ -13,8 +13,8 @@ use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 pub const MAIN: &str = "main";
 
 /// The page background in `ui/app.css`. The window has it before the page is drawn.
-const LIGHT: Color = Color(0xfb, 0xf8, 0xf5, 0xff);
-const DARK: Color = Color(0x1d, 0x18, 0x1b, 0xff);
+const LIGHT: Color = Color(0xfb, 0xf9, 0xf4, 0xff);
+const DARK: Color = Color(0x17, 0x15, 0x18, 0xff);
 
 /// Whether it was visible is left out, because it is shown once the page is ready.
 fn remembered() -> StateFlags {

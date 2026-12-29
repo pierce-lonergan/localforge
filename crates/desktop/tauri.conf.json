@@ -30,7 +30,7 @@
   "plugins": {
     "updater": {
       "endpoints": ["https://github.com/pierce-lonergan/localforge/releases/latest/download/latest.json"],
-      "pubkey": "PUBLIC-KEY-GOES-HERE-UPDATES-ARE-OFF-UNTIL-THEN",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJDNzJCNUI0RkFBQzU1NkIKUldSclZhejZ0TFZ5TEUrZWV1VEwzYmQzWm5McWJoazVrYTF1enJVNHg4cER1TGVyMDNubzQ2NnAK",
       "requireSignedVersion": true,
       "windows": { "installMode": "quiet" }
     }

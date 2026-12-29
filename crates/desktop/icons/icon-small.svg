@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>LocalForge, 16 to 32 px</title>
+  <!-- The same L, larger and simpler, on a slightly lighter tile that does not sink into a dark taskbar. -->
+  <defs>
+    <linearGradient id="dusk" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7d6877"/>
+      <stop offset="1" stop-color="#46363e"/>
+    </linearGradient>
+    <linearGradient id="heat" gradientUnits="userSpaceOnUse" x1="256" y1="512" x2="608" y2="864">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".34" stop-color="#ffe9d6"/>
+      <stop offset=".52" stop-color="#ffae62"/>
+      <stop offset=".7" stop-color="#ff8a2e"/>
+      <stop offset="1" stop-color="#ff6a1c"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="208" fill="url(#dusk)"/>
+  <path d="M256 128h192v512h384v192H320a64 64 0 0 1-64-64z" fill="url(#heat)"/>
+</svg>
