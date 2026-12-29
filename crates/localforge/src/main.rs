@@ -369,8 +369,13 @@ fn without_padding<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
     let short = |(line, n): (&str, usize)| {
         let mut out = String::new();
         for run in line.chars().collect::<Vec<_>>().chunk_by(|a, b| a == b) {
-            let c = run[0].escape_debug();
-            out += &if run.len() > 40 { format!("[{} times '{c}']", run.len()) } else { c.to_string().repeat(run.len()) };
+            // Rust escapes a mark that stands first, but Hindi or Thai cannot be read without
+            // theirs. Variation selectors are invisible, so only the common one for emoji stays.
+            let c = match run[0] {
+                c @ ('\u{fe00}'..='\u{fe0e}' | '\u{e0100}'..='\u{e01ef}') => c.escape_debug().to_string(),
+                c => format!("x{c}").escape_debug().skip(1).collect(),
+            };
+            out += &if run.len() > 40 { format!("[{} times '{c}']", run.len()) } else { c.repeat(run.len()) };
         }
         if n > 1 { format!("{out} [{n} times]") } else { out }
     };
@@ -444,6 +449,18 @@ mod tests {
             assert!(shown.contains("# step 1000") && shown.lines().rev().nth(1).unwrap().contains("scroll up"));
         }
         assert_eq!(edit("a\n    b\nb"), "\nchange AGENTS.md? Other programs act on it by themselves.\n  a\n      b\n  b\n[y/N] ");
+    }
+
+    #[test]
+    fn marks_that_belong_to_a_letter_are_shown_as_written() {
+        let edit = |text: &str| question(&tools::Ask::Edit { path: "AGENTS.md", text });
+        for text in ["\u{939}\u{93f}\u{902}\u{926}\u{940}", "\u{e17}\u{e35}\u{e48}", "\u{26a0}\u{fe0f} Never push"] {
+            assert!(edit(text).contains(text), "{}", edit(text));
+        }
+        // These are invisible and could carry a hidden text.
+        for hidden in ["\u{fe01}", "\u{e0101}", "\u{200b}", "\u{202e}"] {
+            assert!(!edit(&format!("a{hidden}")).contains(hidden), "{hidden:?}");
+        }
     }
 
     #[test]
