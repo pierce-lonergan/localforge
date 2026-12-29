@@ -107,7 +107,9 @@ pub fn scrub(text: &str) -> (String, usize) {
     for re in KEYED.iter() {
         out = re
             .replace_all(&out, |c: &Captures| {
-                let count = is_count(&c[1]) && c[0][c[1].len()..].bytes().all(|b| b.is_ascii_digit());
+                // In a sentence, a comma or a full stop can follow the number.
+                let number = c[0][c[1].len()..].trim_matches(['"', '\'', '.', ',', ';', ')']);
+                let count = is_count(&c[1]) && number.bytes().all(|b| b.is_ascii_digit() || b == b'_');
                 if count || is_setting(&c[1]) || c[0].contains(MASK) {
                     return c[0].to_owned();
                 }
@@ -144,10 +146,10 @@ pub fn scrub(text: &str) -> (String, usize) {
     (out, hits)
 }
 
-/// A setting that names a column, a file or a limit, not a credential.
+/// A setting that names a column, a file, an address or a limit, not a credential.
 fn is_setting(name: &str) -> bool {
     const ENDS: &[&str] = &["PRIMARY_KEY", "FOREIGN_KEY", "PARTITION_KEY", "SORT_KEY", "SORT_KEYS", "_COLUMN",
-        "_COUNT", "_DIR", "_FILE", "_LENGTH", "_LIMIT", "_PATH", "_PREFIX", "_SIZE"];
+        "_COUNT", "_DIR", "_ENDPOINT", "_FILE", "_LENGTH", "_LIMIT", "_PATH", "_PREFIX", "_SIZE", "_TTL", "_URI", "_URL"];
     let name = name.trim_end_matches('=');
     ENDS.iter().any(|k| name.ends_with(k))
 }

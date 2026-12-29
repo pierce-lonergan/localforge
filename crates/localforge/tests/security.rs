@@ -138,6 +138,16 @@ fn a_listed_note_cannot_look_like_two() {
 }
 
 #[test]
+fn the_user_is_told_when_a_part_of_a_note_was_removed() {
+    let (d, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for (note, whole) in [("MAX_TOKENS=64000. More crashes the server", true), ("the admin password: correcthorse99", false)] {
+        let o = localforge(home.path(), &["memory", "--workspace", d.path().to_str().unwrap(), "add", note]);
+        let shown = text(&o.stdout);
+        assert!(shown.starts_with("saved") && shown.contains("removed") != whole, "{shown}");
+    }
+}
+
+#[test]
 fn a_stale_note_is_used_again_once_the_user_saves_it() {
     let (d, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (note, ws) = ("token expiry is compared in UTC", d.path().to_str().unwrap());

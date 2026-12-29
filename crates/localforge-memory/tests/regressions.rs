@@ -189,7 +189,9 @@ fn a_note_too_long_to_recall_is_refused() {
 fn settings_are_kept_and_secret_names_are_still_covered() {
     for t in ["MAX_TOKENS=100000 ./serve.sh works", "TOKENIZER_PATH=models/tok.json", "KEYBOARD_LAYOUT=us-intl",
         "TOKEN_LIMIT=128000 ./serve.sh works", "TOKENS_PER_BATCH=100000", "SSH_KEY_PATH=/etc/ssh/id_rsa",
-        "CACHE_KEY_PREFIX=sessions", "SORT_KEYS=customer_id", "KEY_COLUMN=customer_id"] {
+        "CACHE_KEY_PREFIX=sessions", "SORT_KEYS=customer_id", "KEY_COLUMN=customer_id",
+        "MAX_TOKENS=64000. A higher value crashes the server", "MAX_TOKENS=100_000", "MAX_TOKENS=\"100000\"",
+        "TOKEN_URL=https://login.example.com/oauth/token", "TOKEN_TTL=3600000"] {
         assert_eq!(scrub(t).0, t);
     }
     for name in ["DB_PASSWORD", "PGPASSWORD", "API_KEY_PROD", "SECRET_VALUE", "APIKEY", "GITHUB_TOKEN_RW", "API_KEYS", "KEY2", "TOKEN_FILE_KEY"] {

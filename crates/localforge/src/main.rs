@@ -341,7 +341,8 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
             let id = store.record(&draft, &embedder)?;
             // The agent may have saved the same note, tied to files that changed since.
             store.refresh_anchors(&id, &root)?;
-            println!("saved {id}");
+            let lost = store.atom(&id)?.content.contains("[REDACTED]");
+            println!("saved {id}{}", if lost { ", but parts that looked like secrets were removed" } else { "" });
         }
         MemoryCmd::Recall { query } => {
             let scopes = store.scopes_for(&project)?;
