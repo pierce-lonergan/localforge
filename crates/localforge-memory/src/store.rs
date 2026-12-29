@@ -223,6 +223,16 @@ pub struct Turn {
     pub is_error: bool,
 }
 
+/// One conversation in the ledger.
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub id: String,
+    /// Its first user message.
+    pub first: String,
+    /// When its last turn was added, in seconds since 1970.
+    pub updated: i64,
+}
+
 #[derive(Debug)]
 pub struct Store {
     pub(crate) conn: Connection,
@@ -296,24 +306,34 @@ impl Store {
     }
 
     pub fn turn(&self, session: &str, turn_id: i64) -> Result<Turn> {
+        let sql = format!("SELECT {TURN_COLUMNS} FROM turns WHERE session_id = ?1 AND turn_id = ?2");
         self.conn
-            .query_row(
-                "SELECT turn_id, role, tool, target, content, is_error FROM turns \
-                 WHERE session_id = ?1 AND turn_id = ?2",
-                params![session, turn_id],
-                |r| {
-                    Ok(Turn {
-                        turn_id: r.get(0)?,
-                        role: r.get(1)?,
-                        tool: r.get(2)?,
-                        target: r.get(3)?,
-                        content: r.get(4)?,
-                        is_error: r.get(5)?,
-                    })
-                },
-            )
+            .query_row(&sql, params![session, turn_id], read_turn)
             .optional()?
             .ok_or_else(|| MemoryError::NotFound(format!("turn {turn_id}")))
+    }
+
+    /// All turns of a session, oldest first.
+    pub fn turns(&self, session: &str) -> Result<Vec<Turn>> {
+        let sql = format!("SELECT {TURN_COLUMNS} FROM turns WHERE session_id = ?1 ORDER BY turn_id");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([session], read_turn)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every session that has a user message, newest first.
+    pub fn sessions(&self) -> Result<Vec<Session>> {
+        // The inner query only reads the index, so long outputs do not slow this down.
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, first.content, last.created_at \
+             FROM (SELECT session_id AS id, MAX(turn_id) AS n FROM turns GROUP BY session_id) s \
+             JOIN turns last ON last.session_id = s.id AND last.turn_id = s.n \
+             JOIN turns first ON first.session_id = s.id AND first.turn_id = \
+               (SELECT turn_id FROM turns WHERE session_id = s.id AND role = 'user' ORDER BY turn_id LIMIT 1) \
+             ORDER BY last.created_at DESC, s.id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(Session { id: r.get(0)?, first: r.get(1)?, updated: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ---- Tier 2: atoms ----
@@ -547,6 +567,19 @@ impl RawAtom {
     }
 }
 
+const TURN_COLUMNS: &str = "turn_id, role, tool, target, content, is_error";
+
+fn read_turn(r: &Row) -> rusqlite::Result<Turn> {
+    Ok(Turn {
+        turn_id: r.get(0)?,
+        role: r.get(1)?,
+        tool: r.get(2)?,
+        target: r.get(3)?,
+        content: r.get(4)?,
+        is_error: r.get(5)?,
+    })
+}
+
 fn to_blob(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -600,6 +633,27 @@ mod tests {
         assert!(s.conn.execute("DELETE FROM turns", []).is_err());
         assert!(s.conn.execute("UPDATE turns SET content = 'x'", []).is_err());
         assert!(matches!(s.turn("s1", 9), Err(MemoryError::NotFound(_))));
+    }
+
+    #[test]
+    fn sessions_are_listed_newest_first_with_their_first_message() {
+        let (mut s, _) = setup();
+        let mut add = |session: &str, role: &str, content: &str| {
+            s.append_turn(session, &TurnDraft { role, tool: None, target: None, content, is_error: false }).unwrap();
+        };
+        add("1", "user", "fix the parser");
+        add("1", "assistant", "done");
+        add("2", "user", "add a test");
+        add("1", "user", "and the docs");
+        add("3", "assistant", "nobody asked");
+        let list = s.sessions().unwrap();
+        let shown: Vec<_> = list.iter().map(|x| (x.id.as_str(), x.first.as_str())).collect();
+        // All were written in the same second or so, and then the id decides.
+        assert!(shown.contains(&("1", "fix the parser")) && shown.contains(&("2", "add a test")) && shown.len() == 2);
+        assert!(list.windows(2).all(|w| (w[0].updated, &w[0].id) > (w[1].updated, &w[1].id)));
+        let turns = s.turns("1").unwrap();
+        assert_eq!(turns.iter().map(|t| (t.turn_id, t.content.as_str())).collect::<Vec<_>>(), [(1, "fix the parser"), (2, "done"), (3, "and the docs")]);
+        assert!(s.turns("none").unwrap().is_empty());
     }
 
     #[test]

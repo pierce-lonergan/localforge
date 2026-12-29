@@ -140,6 +140,13 @@ impl Store {
         })
     }
 
+    /// All notes in these scopes that have not been replaced, newest first.
+    pub fn notes(&self, scopes: &[Scope]) -> Result<Vec<Atom>> {
+        let mut all: Vec<Atom> = self.active_atoms(scopes)?.into_values().collect();
+        all.sort_by(|a, b| b.valid_from.cmp(&a.valid_from).then(a.id.cmp(&b.id)));
+        Ok(all)
+    }
+
     fn keyword_hits(&self, query: &str, scopes: &[Scope]) -> Result<Vec<String>> {
         let Some(expr) = fts_query(query) else { return Ok(vec![]) };
         let (filter, mut args) = scope_filter(scopes, 2);
