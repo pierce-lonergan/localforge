@@ -76,9 +76,9 @@ The project started from a longer design study. The code departs from it where t
 
 ## Next
 
-1. A real embedding model. The built-in one matches spelling, not meaning.
-2. A sandbox for shell commands.
-3. File snapshots and undo.
-4. Offline note clean-up, with changes shown as a diff for approval.
-5. A task benchmark, to find out whether memory makes the agent better or only cheaper.
-6. A desktop app.
+1. A desktop app with automatic updates.
+2. A real embedding model. The built-in one matches spelling, not meaning.
+3. A sandbox for shell commands.
+4. File snapshots and undo.
+5. Offline note clean-up, with changes shown as a diff for approval.
+6. A task benchmark, to find out whether memory makes the agent better or only cheaper.

@@ -4,7 +4,7 @@ A coding agent that runs on your own machine, with a memory that stays there too
 
 Local models are slow at reading long prompts, and they get worse as prompts grow. LocalForge keeps the prompt stable so the server can reuse its cache, folds old tool output in batches, and saves useful notes between sessions in one SQLite file.
 
-> **Early version (0.1).** The agent works from the command line and has been tried with small local models. Shell commands are not sandboxed. There is no desktop app yet.
+> **Early version (0.1).** The agent works from the command line. The desktop app is the next step. Shell commands are not sandboxed.
 
 ## What it does
 
@@ -17,7 +17,18 @@ Local models are slow at reading long prompts, and they get worse as prompts gro
 
 ## Measured results
 
-RESULTS_PLACEHOLDER
+**Prompt cache.** One scripted session of 22 steps, with a 7B model on a 12 GB card:
+
+| How the prompt is managed | Processed by the server | Taken from cache |
+| :--- | ---: | ---: |
+| Never clean up | 26,172 tokens | 91.3% |
+| **LocalForge** | 33,198 tokens | 87.2% |
+| Clean up at every step | 115,002 tokens | 33.7% |
+| System prompt changes each step | 301,997 tokens | 0.1% |
+
+In a session this short, LocalForge processed a little more than never cleaning up, in return for a smaller prompt. [Details and limits](docs/results/cache-reuse.md).
+
+**Coding tasks.** A 7B model is too weak for this. An earlier build with Qwen2.5-7B solved 4 of 16 runs on three small Python tasks. Larger models, including the default one, have not been measured yet.
 
 ## Get started
 
