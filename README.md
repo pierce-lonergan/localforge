@@ -26,7 +26,7 @@ You need [Rust](https://rustup.rs) 1.91 or newer, a C compiler, and `llama-serve
 ```
 git clone https://github.com/pierce-lonergan/localforge
 cd localforge
-cargo install --path crates/localforge
+cargo install --locked --path crates/localforge
 
 localforge doctor
 localforge plan --gguf model.gguf
