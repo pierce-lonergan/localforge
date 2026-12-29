@@ -106,7 +106,7 @@ impl Shape {
 
     fn kv_bytes(&self, layer: usize, ctx: u64) -> u64 {
         let cells = match self.sliding {
-            Some((window, every)) if (layer + 1) % every != 0 => ctx.min(window + 512),
+            Some((window, every)) if !(layer + 1).is_multiple_of(every) => ctx.min(window + 512),
             _ => ctx,
         };
         (self.kv_per_token[layer] * cells as f64) as u64
