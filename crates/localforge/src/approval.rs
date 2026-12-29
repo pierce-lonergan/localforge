@@ -1,7 +1,7 @@
 //! Asks the user in a window and waits for the answer.
 
 use crate::event::{AskKind, Event, State};
-use crate::show::{for_window, safe_line, without_padding};
+use crate::show::{for_window, whole_path, without_padding};
 use crate::stop::Stop;
 use crate::tools::{Approver, Ask};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -69,7 +69,7 @@ impl Approvals {
 fn event(id: u64, ask: &Ask) -> Event {
     let (kind, path, full) = match ask {
         Ask::Command(c) => (AskKind::Command, None, *c),
-        Ask::Edit { path, text } => (AskKind::Edit, Some(safe_line(path)), *text),
+        Ask::Edit { path, text } => (AskKind::Edit, Some(whole_path(path, for_window)), *text),
     };
     let (lines, shortened) = without_padding(full.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)), for_window);
     Event::Ask { ask: id, kind, path, text: lines.join("\n"), length: full.chars().count(), shortened }
@@ -92,7 +92,9 @@ mod tests {
         let (_, _, text, length, shortened) = show(Ask::Command(&format!("ls{}; rm x\u{202e}", " ".repeat(5_000))));
         assert_eq!((text.as_str(), length, shortened), ("ls[5000 times ' ']; rm x\\u{202e}", 5_009, true));
         let (kind, path, text, _, shortened) = show(Ask::Edit { path: "a\nb", text: "x\r\nx\r\nx\ty\n" });
-        assert_eq!((kind, path.unwrap().as_str(), text.as_str(), shortened), (AskKind::Edit, "a b", "x [2 times]\nx\ty\n", true));
+        assert_eq!((kind, path.unwrap().as_str(), text.as_str(), shortened), (AskKind::Edit, "a\\nb", "x [2 times]\nx\ty\n", true));
+        let long = format!("{}.git/hooks/pre-commit", "folder/".repeat(60));
+        assert_eq!(show(Ask::Edit { path: &long, text: "x" }).1, Some(long));
     }
 
     #[test]

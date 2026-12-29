@@ -6,7 +6,7 @@ use localforge::event::{Event, State};
 use localforge::llm::Client;
 use localforge::plan::{Plan, Shape, gib};
 use localforge::server::{Launch, Server};
-use localforge::show::{for_terminal, safe, safe_line, without_padding};
+use localforge::show::{for_terminal, safe, safe_line, whole_path, without_padding};
 use localforge::stop::Stop;
 use localforge::{agent, bench, code, gguf, notes, plan, server, tools};
 use localforge_memory::recall::RecallOptions;
@@ -312,7 +312,7 @@ fn question(ask: &tools::Ask) -> String {
     let (what, text, n) = match ask {
         tools::Ask::Command(c) => ("run this command?".to_owned(), without_padding(c.split('\n'), for_terminal).0.join("\\n"), c.chars().count()),
         tools::Ask::Edit { path, text } => {
-            let what = format!("change {}? Other programs act on it by themselves.", safe_line(path));
+            let what = format!("change {}? Other programs act on it by themselves.", whole_path(path, for_terminal));
             (what, without_padding(text.lines(), for_terminal).0.join("\n  "), text.chars().count())
         }
     };

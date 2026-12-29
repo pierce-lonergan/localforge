@@ -46,6 +46,11 @@ pub fn without_padding<'a>(lines: impl Iterator<Item = &'a str>, escape: fn(char
     (lines, shortened)
 }
 
+/// The path of a file in a question. It is never cut, because its end says which file it is.
+pub fn whole_path(path: &str, escape: fn(char) -> String) -> String {
+    without_padding(std::iter::once(path), escape).0.concat()
+}
+
 /// A character as shown in a question, where a hidden one has to be seen.
 pub fn for_terminal(c: char) -> String {
     // Rust escapes a mark that stands first, but Hindi or Thai cannot be read without
