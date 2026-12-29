@@ -192,6 +192,8 @@ impl Agent<'_> {
                 if std::mem::replace(&mut was_empty, true) {
                     bail!("the model gave an empty reply twice in a row");
                 }
+                // Some chat templates refuse two user messages in a row, and an empty reply.
+                self.add(&mut ctx, Message::new(0, Role::Assistant, "(no reply)"))?;
                 let nudge = "Your last reply was empty. Call a tool, or say what you did if you are done.";
                 self.add(&mut ctx, Message::new(0, Role::User, nudge))?;
                 continue;
@@ -658,6 +660,8 @@ pub(crate) mod tests {
         empty["choices"][0]["message"]["reasoning_content"] = json!("I should edit the file");
         let (out, reqs) = run(vec![empty.clone(), says("done")], dir.path(), &mut store, 5);
         assert_eq!((out.unwrap().answer.as_str(), reqs.len()), ("done", 2));
+        let roles: Vec<&Value> = reqs[1]["messages"].as_array().unwrap().iter().map(|m| &m["role"]).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"], "some templates want turns to alternate");
         let (out, _) = run(vec![empty.clone(), empty], dir.path(), &mut store, 5);
         assert!(out.is_err(), "two empty replies in a row are a failure");
     }
