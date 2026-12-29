@@ -172,22 +172,32 @@ impl Client {
         if r.tools.as_array().is_some_and(|t| !t.is_empty()) {
             body["tools"] = r.tools.clone();
         }
-        let mut req = http
-            .post(format!("{}/v1/chat/completions", self.base))
-            .config()
-            .timeout_global(Some(reply_limit(r.max_tokens)))
-            .build();
-        if let Some(k) = &self.key {
-            req = req.header("Authorization", format!("Bearer {k}"));
-        }
-        let mut res = req.send_json(&body).context("the model server did not answer")?;
-        let status = res.status();
-        if status.is_success() && res.body().mime_type() == Some("text/event-stream") {
+        let post = |body: &Value| {
+            let mut req = http
+                .post(format!("{}/v1/chat/completions", self.base))
+                .config()
+                .timeout_global(Some(reply_limit(r.max_tokens)))
+                .build();
+            if let Some(k) = &self.key {
+                req = req.header("Authorization", format!("Bearer {k}"));
+            }
+            req.send_json(body).context("the model server did not answer")
+        };
+        let mut res = post(&body)?;
+        if res.status().is_success() && res.body().mime_type() == Some("text/event-stream") {
             // Each token comes with a few hundred bytes around it.
             let limit = MAX_REPLY + 1024 * u64::from(r.max_tokens);
             return read_stream(res.body_mut().with_config().limit(limit).reader(), on_piece);
         }
-        let text = res.body_mut().read_to_string()?;
+        let mut text = res.body_mut().read_to_string()?;
+        // llama.cpp until May 2025 answers "Cannot use tools with stream".
+        if !res.status().is_success() && ["with stream", "stream_options"].iter().any(|s| text.contains(s)) {
+            body["stream"] = json!(false);
+            body.as_object_mut().and_then(|b| b.remove("stream_options"));
+            res = post(&body)?;
+            text = res.body_mut().read_to_string()?;
+        }
+        let status = res.status();
         if !status.is_success() {
             bail!(ServerError { status: status.as_u16(), body: text.chars().take(600).collect() });
         }
@@ -377,7 +387,7 @@ fn parse_reply(v: &Value) -> Result<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::tests::fake_stream;
+    use crate::agent::tests::{fake_server, fake_stream, says};
 
     #[test]
     fn only_this_machine_unless_allowed() {
@@ -541,6 +551,20 @@ mod tests {
         let err = old("{\"code\": 400, \"type\": \"exceed_context_size_error\"}");
         assert!(err.downcast_ref::<ServerError>().unwrap().is_too_long(), "{err:#}");
         assert_eq!(old("odd").downcast_ref::<ServerError>().unwrap().status, 500);
+    }
+
+    #[test]
+    fn a_server_that_cannot_stream_is_asked_for_a_whole_reply() {
+        let failed = |text: &str| json!({"status": 500, "error": {"code": 500, "message": text, "type": "server_error"}});
+        let refused = failed("Cannot use tools with stream");
+        let (client, reqs) = fake_server(vec![refused.clone(), says("ok"), refused, failed("busy"), failed("busy")]);
+        assert_eq!(chat(&client, 1, &Stop::default()).0.unwrap().content, "ok");
+        let req = reqs.lock().unwrap()[1].clone();
+        assert!(req["stream"] == false && req.get("stream_options").is_none(), "{req}");
+        for _ in 0..2 {
+            assert!(chat(&client, 1, &Stop::default()).0.unwrap_err().to_string().contains("busy"));
+        }
+        assert_eq!(reqs.lock().unwrap().len(), 5, "other errors are not asked about twice");
     }
 
     #[test]
