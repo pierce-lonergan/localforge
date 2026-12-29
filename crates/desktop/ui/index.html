@@ -1,25 +1,17 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width">
-  <title>LocalForge</title>
-  <link rel="stylesheet" href="app.css">
-  <script type="module" src="app.js"></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>LocalForge</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<script src="theme.js"></script>
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
 </head>
 <body>
-  <!-- A plain page to try the app with, until the real interface takes its place. -->
-  <header>
-    <strong>LocalForge</strong> <span id="version"></span>
-    <button id="folder">Choose a folder</button>
-    <select id="models"></select>
-    <button id="update" hidden>Update ready</button>
-  </header>
-  <main id="log"></main>
-  <form id="form">
-    <textarea id="text" rows="3" placeholder="What should be done?"></textarea>
-    <button>Send</button>
-    <button type="button" id="stop">Stop</button>
-  </form>
+<div id="app"></div>
+<div id="spoken" class="sr" role="status" aria-live="polite"></div>
 </body>
 </html>
