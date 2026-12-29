@@ -123,11 +123,9 @@ impl Updates {
     }
 
     async fn newest(&self) -> Result<Option<Update>, Error> {
-        match self.app.updater_builder().timeout(ANSWER_LIMIT).build()?.check().await {
-            // There is no release yet.
-            Err(Error::ReleaseNotFound) => Ok(None),
-            other => other,
-        }
+        // The plugin would hide the window before it starts the installer, and it would stay
+        // hidden if that fails. If it works, the app ends right away.
+        self.app.updater_builder().timeout(ANSWER_LIMIT).on_before_exit(|| {}).build()?.check().await
     }
 
     async fn download(&self, mut update: Update, asked: bool) {
