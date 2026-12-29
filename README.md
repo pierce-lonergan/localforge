@@ -4,7 +4,7 @@ A coding agent that runs on your own machine, with a memory that stays there too
 
 Local models are slow at reading long prompts, and they get worse as prompts grow. LocalForge keeps the prompt stable so the server can reuse its cache, folds old tool output in batches, and saves useful notes between sessions in one SQLite file.
 
-> **Early version (0.1).** The agent works from the command line. The desktop app is the next step. Shell commands are not sandboxed.
+> **Early version (0.1).** The agent works from the command line. The desktop app is being built and has no installer yet. Shell commands are not sandboxed.
 
 ## What it does
 

@@ -1,0 +1,101 @@
+name: release
+# Publishes the desktop app. A tag such as v0.2.0 starts it, see docs/RELEASING.md.
+on:
+  push:
+    tags: ["v*"]
+permissions: {}
+concurrency:
+  group: release
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  # From npm, ready to run. The newest one for the Tauri version in Cargo.lock.
+  TAURI_CLI: "@tauri-apps/cli@2.12.6"
+jobs:
+  # Runs the code of all dependencies, so it gets neither the signing key nor write access.
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      pubkey: ${{ steps.check.outputs.pubkey }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91 --profile minimal
+      - run: rustup default 1.91
+      - name: Check the version and the public key
+        id: check
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "localforge-desktop").version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version"
+            exit 1
+          fi
+          pubkey=$(jq -r .plugins.updater.pubkey crates/desktop/tauri.conf.json)
+          if [[ "$pubkey" == PUBLIC-KEY-GOES-HERE* ]]; then
+            echo "::error::There is no public key in tauri.conf.json, so this version could never update itself"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "pubkey=$pubkey" >> "$GITHUB_OUTPUT"
+      - run: npm install --ignore-scripts --no-save --prefix "$RUNNER_TEMP/tauri" "$TAURI_CLI"
+      - name: Build the installer
+        working-directory: crates/desktop
+        run: |
+          "$RUNNER_TEMP/tauri/node_modules/.bin/tauri" build --ci --bundles nsis -- --locked
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: installer
+          path: target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      PUBKEY: ${{ needs.build.outputs.pubkey }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: installer
+      - run: npm install --ignore-scripts --no-save --prefix "$RUNNER_TEMP/tauri" "$TAURI_CLI"
+      - name: Sign the installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          "$RUNNER_TEMP/tauri/node_modules/.bin/tauri" signer sign --app-version "$VERSION" "LocalForge_${VERSION}_x64-setup.exe"
+      - name: Check that the app accepts this key
+        run: |
+          key_id() { base64 -d | sed -n 2p | base64 -d | tail -c +3 | head -c 8 | od -An -tx1; }
+          signed=$(key_id < "LocalForge_${VERSION}_x64-setup.exe.sig")
+          if [ -z "$signed" ] || [ "$signed" != "$(key_id <<< "$PUBKEY")" ]; then
+            echo "::error::The signing key does not belong to the public key in tauri.conf.json"
+            exit 1
+          fi
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          setup="LocalForge_${VERSION}_x64-setup.exe"
+          # What is new is the message of the tag.
+          tag=$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq '.object | select(.type == "tag").sha')
+          if [ -n "$tag" ]; then gh api "repos/$GH_REPO/git/tags/$tag" --jq .message > notes.md; else : > notes.md; fi
+          jq -n --arg version "$VERSION" --rawfile notes notes.md --rawfile signature "$setup.sig" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg url "$GITHUB_SERVER_URL/$GH_REPO/releases/download/$GITHUB_REF_NAME/$setup" \
+            '{version: $version, notes: $notes, pub_date: $date, platforms: {"windows-x86_64": {signature: $signature, url: $url}}}' \
+            > latest.json
+          # A draft first, so that nobody finds a release without its files.
+          gh release create "$GITHUB_REF_NAME" "$setup" latest.json --verify-tag --draft --title "LocalForge $VERSION" --notes-file notes.md
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

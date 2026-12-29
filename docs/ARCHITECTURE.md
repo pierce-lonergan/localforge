@@ -56,7 +56,7 @@ Levels run from untrusted external text, through agent notes and verified result
 
 ## Runs, chats and events
 
-The agent is a library, `crates/localforge`, with the command line on top. The desktop app will use the same library.
+The agent is a library, `crates/localforge`, with the command line on top. The desktop app uses the same library.
 
 - **Events.** A run reports what it does as events: the state, pieces of the reply, tool calls with their output, and token counts. The command line prints some of them as lines.
 - **Live text.** Replies are read as a stream. A server that does not stream still works, but its reply shows up in one piece.
@@ -65,6 +65,17 @@ The agent is a library, `crates/localforge`, with the command line on top. The d
 - **Earlier chats.** A chat can be opened again from the ledger. The model then gets the latest messages and answers, in at most a quarter of the window, and no tool output. The same happens to an open chat when its messages would leave too little room for the next one and a step of tool output.
 
 Tool output is reported as the model saw it, secrets included. Only the copy in the ledger has them removed.
+
+## The desktop app
+
+`crates/desktop` is a [Tauri](https://tauri.app) window over the library. The page in `ui` is plain HTML, CSS and JavaScript without a build step.
+
+- **Page and app.** The page can call the app's commands and listen to its events, and nothing else. It cannot load anything from the internet or leave the app. The app checks each path and value that the page sends.
+- **Without a window.** Settings, model finding, chats and runs are in a part that does not know Tauri, `src/core.rs` and its neighbours, so tests need no window.
+- **Runs.** There is one at a time, in its own thread. The model server stays between runs and is replaced when the model settings change. A second copy of the app watches it and stops it, even if the app is killed.
+- **Models.** They are found in the folders of Ollama, LM Studio and Hugging Face. No other places are searched.
+- **Files.** Notes, chats, `settings.json` and a short log are in `%LOCALAPPDATA%\localforge`. The log has no chat text. The program is in `%LOCALAPPDATA%\Programs\LocalForge`. Uninstalling removes the program and leaves the first folder alone.
+- **Updates.** The app looks shortly after the start and every six hours, and downloads by itself. A download counts only if it is signed with the project's key for exactly that version. It is installed when the user asks for it or closes the app, never during a run. Copies that were not installed do not update. See [Releasing](RELEASING.md).
 
 ## Differences from the original design
 
@@ -88,9 +99,8 @@ The project started from a longer design study. The code departs from it where t
 
 ## Next
 
-1. A desktop app with automatic updates.
-2. A real embedding model. The built-in one matches spelling, not meaning.
-3. A sandbox for shell commands.
-4. File snapshots and undo.
-5. Offline note clean-up, with changes shown as a diff for approval.
-6. A task benchmark, to find out whether memory makes the agent better or only cheaper.
+1. A real embedding model. The built-in one matches spelling, not meaning.
+2. A sandbox for shell commands.
+3. File snapshots and undo.
+4. Offline note clean-up, with changes shown as a diff for approval.
+5. A task benchmark, to find out whether memory makes the agent better or only cheaper.
