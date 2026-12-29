@@ -97,12 +97,17 @@ export function plan(path, ctx = app.settings.ctx) {
 /** Layers on the graphics card, never more than there are. */
 export const onCard = (p) => Math.max(0, Math.min(p.gpu_layers, p.layers));
 const share = (p) => (p.layers ? onCard(p) / p.layers : 0);
+/** Main memory that a model takes: its weights, and the context of the layers that run there. */
+const inMemory = (p) => p.cpu_weights + (p.kv ?? 0) * (1 - share(p));
+/** Where models are looked for. */
+export const PLACES = "the folders of Ollama, LM Studio and Hugging Face, and in your downloads";
 
 /** How a model fits this computer, in plain words. */
 export function fitWords(p, size = 0) {
   if (p.error) return p.error;
   const { system } = app;
-  if (system && p.cpu_weights > system.ram_free) return `Not enough free memory. It needs ${memory(p.cpu_weights)} next to the graphics card, and ${memory(system.ram_free)} is free.`;
+  const need = inMemory(p);
+  if (system && need > system.ram_free) return `Not enough free memory. It needs ${memory(need)}${onCard(p) ? " next to the graphics card" : ""}, and ${memory(system.ram_free)} is free.`;
   const small = size && size < 6e9 ? " Models this small often get coding tasks wrong." : "";
   if (system && !system.gpu) return `No NVIDIA graphics card was found, so it runs on the processor. Expect long waits.${small}`;
   const s = share(p);
@@ -116,7 +121,7 @@ export function fitWords(p, size = 0) {
 export async function suggest() {
   const rated = await Promise.all((app.models ?? []).map(async (m) => {
     const p = await plan(m.path);
-    const bad = p.error || (app.system && p.cpu_weights > app.system.ram_free);
+    const bad = p.error || (app.system && inMemory(p) > app.system.ram_free);
     return { m, fair: bad ? -1 : Math.min(share(p), 0.4) };
   }));
   rated.sort((a, b) => b.fair - a.fair || b.m.size - a.m.size);

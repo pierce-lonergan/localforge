@@ -4,7 +4,7 @@ import { call } from "./backend.js";
 import { h, $, fill, link, button, choices, row, mark, emblem, tell } from "./dom.js";
 import { ctxName, memory, number, plain } from "./words.js";
 import { draw } from "./markdown.js";
-import { app, know, plan, running, save, lacks, keepDrafts, dropDrafts } from "./state.js";
+import { app, know, plan, running, save, lacks, keepDrafts, dropDrafts, PLACES } from "./state.js";
 import { comeBack, getServer, layerChart, lookAgain, modelPicker, pickModelFile, serverForm, todo } from "./models.js";
 import { drawSide, drawTop } from "./app.js";
 
@@ -71,7 +71,7 @@ function drawModels() {
   if (!parts) return;
   const { model } = app.settings;
   fill(parts.model,
-    !app.models ? h("p.help", null, "Looking for models") : app.models.length || model ? modelPicker(model, pick) : h("p", null, "No model was found in the folders of Ollama, LM Studio and Hugging Face."),
+    !app.models ? h("p.help", null, "Looking for models") : app.models.length || model ? modelPicker(model, pick) : h("p", null, `No model was found in ${PLACES}.`),
     h("div.buttons", null,
       link("Choose a model file", () => pickModelFile(pick), { "data-key": "file" }),
       link("Use a model server", () => { byAddress = !byAddress; drawModels(); if (byAddress) $('[data-key="server-url"]').focus(); }, { "data-key": "address", "aria-expanded": String(byAddress) }),
@@ -134,7 +134,8 @@ export function drawUpdates() {
       u.state === "ready" ? h("p.help", null, mark(`${v} is ready`), " It is installed when you restart or close the app.") : h("p.help", { role: "status" }, words))),
     u.state === "ready" && u.notes && notes,
     h("div.buttons", null,
-      u.state !== "ready" ? button("Look for updates", check, { "data-key": "check", disabled: u.state === "checking" || u.state === "downloading" })
+      // Switched off means that the app does not go online at all.
+      u.state === "off" ? null : u.state !== "ready" ? button("Look for updates", check, { "data-key": "check", disabled: u.state === "checking" || u.state === "downloading" })
         : running() ? h("span.help", null, "You can restart when the current task is done.") : button(app.restarting ? "Restarting" : "Restart now", restart, { "data-key": "check", disabled: app.restarting }),
       h("label.check", null, auto, "Download updates automatically")));
 }

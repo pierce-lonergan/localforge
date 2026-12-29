@@ -3,7 +3,7 @@
 import { call } from "./backend.js";
 import { h, $, fill, link, button, row, mark, emblem, tell } from "./dom.js";
 import { base, plain } from "./words.js";
-import { app, addModel, know, newChat, save, suggest, withRecent } from "./state.js";
+import { app, addModel, know, newChat, save, suggest, withRecent, PLACES } from "./state.js";
 import { comeBack, getModel, getServer, lookAgain, modelPicker, pickModelFile, serverForm, todo } from "./models.js";
 import { go, loadChats } from "./app.js";
 
@@ -55,7 +55,7 @@ async function pickFolder() {
 
 function drawModel() {
   const { model } = at;
-  if (at.looking && !app.models) return fill(boxes.model, h("p.value", null, "Looking for models"), h("p.under", null, "In the folders of Ollama, LM Studio and Hugging Face."));
+  if (at.looking && !app.models) return fill(boxes.model, h("p.value", null, "Looking for models"), h("p.under", null, `In ${PLACES}.`));
   const more = [
     link("Choose a model file", () => pickModelFile(pick), { "data-key": "file" }),
     link(at.address ? "Leave out the server" : "Use a model server", () => { at.address = !at.address; draw(); if (at.address) $('[data-key="server-url"]').focus(); }, { "data-key": "address", "aria-expanded": String(at.address) }),
@@ -68,7 +68,7 @@ function drawModel() {
     !noModel() && picker,
     h("div.missing", null,
       h("p.value", null, both ? "This computer has no model yet" : noServer() ? "One more thing: the program that runs it" : "This computer has no model yet"),
-      h("p.under", null, both ? "And nothing that runs one. This is how you get both:" : noServer() ? "The model is there, but llama-server was not found. This is how you get it:" : "LocalForge looked in the folders of Ollama, LM Studio and Hugging Face. This is how you get one:"),
+      h("p.under", null, both ? "And nothing that runs one. This is how you get both:" : noServer() ? "The model is there, but llama-server was not found. This is how you get it:" : `LocalForge looked in ${PLACES}. This is how you get one:`),
       todo([noServer() && getServer(), noModel() && getModel(), comeBack()])),
     h("div.row-of", null, lookAgain(() => look()), more), form);
 }
