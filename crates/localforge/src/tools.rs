@@ -64,6 +64,8 @@ fn is_device_name(name: &str) -> bool {
 
 pub struct Tools {
     root: PathBuf,
+    /// Where commands start: the same folder as the user named it.
+    start: PathBuf,
     approve: Approver,
     pub command_timeout: Duration,
     /// Ends a command and refuses changes once it is set.
@@ -130,11 +132,12 @@ pub fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 
 impl Tools {
     pub fn new(root: &Path, approve: Approver) -> Result<Self> {
+        let start = plain(&std::path::absolute(root)?);
         let root = root
             .canonicalize()
             .with_context(|| format!("workspace not found: {}", root.display()))?;
         ensure!(root.is_dir(), "the workspace must be a folder");
-        Ok(Self { root, approve, command_timeout: Duration::from_secs(180), stop: Stop::default() })
+        Ok(Self { root, start, approve, command_timeout: Duration::from_secs(180), stop: Stop::default() })
     }
 
     pub fn root(&self) -> &Path {
@@ -384,7 +387,7 @@ impl Tools {
             }
         }
         let mut child = cmd
-            .current_dir(plain(&self.root))
+            .current_dir(&self.start)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -507,8 +510,8 @@ fn kill_tree(child: &mut std::process::Child) {
 fn plain(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     match s.strip_prefix(r"\\?\") {
-        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
-        _ => p.to_owned(),
+        Some(rest) => rest.strip_prefix(r"UNC\").map_or(rest.into(), |share| format!(r"\\{share}").into()),
+        None => p.to_owned(),
     }
 }
 
@@ -672,6 +675,25 @@ mod tests {
 
     fn call(t: &mut Tools, name: &str, args: Value) -> Result<String> {
         t.run(name, &args).unwrap()
+    }
+
+    /// The real path of a folder on a network drive has no drive letter. `cmd`, and so `npm`,
+    /// cannot work there and quietly goes to the Windows folder. A junction is resolved the same way.
+    #[cfg(windows)]
+    #[test]
+    fn commands_start_in_the_folder_as_the_user_named_it() {
+        let (_, dir) = tools(true);
+        let link = dir.path().join("link");
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(dir.path().join("real")).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let mut t = Tools::new(&link, Box::new(|_| true)).unwrap();
+        let out = call(&mut t, "run_command", json!({"command": "cmd /c cd"})).unwrap();
+        assert!(out.trim_end().ends_with("\\link"), "{out}");
+        assert!(t.root().ends_with("real"));
+        for (path, want) in [(r"\\?\C:\a", r"C:\a"), (r"\\?\UNC\server\share\a", r"\\server\share\a"), (r"\\server\share", r"\\server\share")] {
+            assert_eq!(plain(Path::new(path)), Path::new(want));
+        }
     }
 
     #[test]
