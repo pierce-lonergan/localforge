@@ -291,7 +291,8 @@ fn doctor() -> Result<()> {
     let chosen = std::env::var_os("LOCALFORGE_LLAMA_SERVER");
     match server::find_binary(chosen.as_deref().map(Path::new)) {
         Some(p) => println!("llama-server: {}", p.display()),
-        None => println!("llama-server: not found (install llama.cpp or Ollama)"),
+        // The copy inside Ollama is only looked for on Windows.
+        None => println!("llama-server: not found (install llama.cpp{})", if cfg!(windows) { " or Ollama" } else { "" }),
     }
     Ok(())
 }

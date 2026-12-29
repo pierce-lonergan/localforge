@@ -105,3 +105,12 @@ fn doctor_finds_the_server_that_run_would_use() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("my-server"), "{text}");
 }
+
+#[test]
+fn doctor_suggests_ollama_only_where_its_copy_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = localforge(dir.path()).arg("doctor").env("PATH", dir.path()).env_remove("LOCALFORGE_LLAMA_SERVER").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("llama-server: not found (install llama.cpp"), "{text}");
+    assert_eq!(text.contains("Ollama"), cfg!(windows), "{text}");
+}
