@@ -13,7 +13,7 @@ Local models are slow at reading long prompts, and they get worse as prompts gro
 - **Can undo a clean-up.** Folded output is kept in a ledger, and the model can ask for it back.
 - **Remembers across sessions.** Notes are tied to the files they describe and are skipped once those files change.
 - **Looks up code by name.** An index answers "where is this defined" and "who calls it" without reading whole files.
-- **Plans for your hardware.** It reads the model file and works out how many layers fit on your GPU.
+- **Plans for your hardware.** It reads the model file and works out how many layers fit on your NVIDIA GPU.
 
 ## Measured results
 
@@ -33,7 +33,7 @@ localforge plan --gguf model.gguf
 localforge run "add a test for the parser" --gguf model.gguf --workspace path/to/project
 ```
 
-To use a server that is already running, replace `--gguf model.gguf` with `--url http://127.0.0.1:8080`.
+To use a server that is already running, replace `--gguf model.gguf` with `--url http://127.0.0.1:8080`. Do this if your GPU is not from NVIDIA: with `--gguf`, LocalForge only finds NVIDIA GPUs and otherwise puts the whole model on the CPU.
 
 | Command | What it does |
 | :--- | :--- |
