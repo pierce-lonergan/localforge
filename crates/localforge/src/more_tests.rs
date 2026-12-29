@@ -143,6 +143,25 @@ fn the_guard_starts_at_the_third_repeat_and_bad_json_is_repaired() {
 }
 
 #[test]
+fn arguments_go_back_as_a_json_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = json!("{\"path\": \"a\"}");
+    for args in [json!(""), json!(" "), json!("null"), json!("[]"), json!(null), json!([]), json!({}), good.clone()] {
+        let mut call = calls("list_files", json!({}));
+        call["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = args.clone();
+        let (out, reqs) = run(vec![call, says("ok")], dir.path(), &mut store(), 5);
+        assert_eq!(out.unwrap().answer, "ok");
+        let sent = &reqs[1]["messages"][2]["tool_calls"][0]["function"]["arguments"];
+        let kept = args == good || args.is_object();
+        assert_eq!(*sent, if kept { args } else { json!("{}") });
+    }
+    // A call without a function to repair is still only an unknown tool.
+    let mut call = calls("list_files", json!({}));
+    call["choices"][0]["message"]["tool_calls"][0]["function"] = json!("oops");
+    run(vec![call, says("ok")], dir.path(), &mut store(), 5).0.unwrap();
+}
+
+#[test]
 fn a_prompt_that_cannot_fit_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("AGENTS.md"), "x".repeat(60_000)).unwrap();

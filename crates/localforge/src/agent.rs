@@ -333,8 +333,11 @@ impl Agent<'_> {
         m.tool_calls = reply.raw_calls.clone().map(|mut raw| {
             for (r, c) in raw.as_array_mut().into_iter().flatten().zip(&reply.calls) {
                 r["id"] = json!(c.id);
-                if c.args.is_err() {
-                    // Broken JSON in the history makes some chat templates fail.
+                // Broken JSON in the history makes some chat templates fail, and so does anything
+                // that is not an object, such as the empty text some servers send for no arguments.
+                let args = &r["function"]["arguments"];
+                let is_object = |s| serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object());
+                if !args.is_object() && !args.as_str().is_some_and(is_object) && r["function"].is_object() {
                     r["function"]["arguments"] = json!("{}");
                 }
             }
