@@ -1,13 +1,14 @@
 //! The one window of the app.
 
 use localforge_desktop::log;
+use localforge_desktop::place::{Area, fitted};
 use localforge_desktop::settings::Theme;
 use std::path::Path;
 use std::time::Duration;
 use tauri::plugin::TauriPlugin;
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::window::Color;
-use tauri::{App, AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry};
+use tauri::{App, AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 pub const MAIN: &str = "main";
@@ -39,12 +40,17 @@ pub fn open(app: &App, data: &Path, theme: Theme) -> tauri::Result<()> {
     let window = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::default())
         .title("LocalForge")
         .inner_size(1180.0, 780.0)
-        .min_inner_size(720.0, 520.0)
+        // A screen of 1920x1080 at 200% has room for a height of about 460.
+        .min_inner_size(720.0, 400.0)
         .center()
         .prevent_overflow()
         .visible(false)
         .theme(native(theme))
         .data_directory(cache_dir(data))
+        .initialization_script(include_str!("keys.js"))
+        .zoom_hotkeys_enabled(true)
+        // The browser would keep what is typed into the fields, and offer it again.
+        .general_autofill_enabled(false)
         // The page never leaves the app, whatever a file or a model puts on it.
         .on_navigation(is_ours)
         .on_new_window(|_, _| NewWindowResponse::Deny)
@@ -56,6 +62,9 @@ pub fn open(app: &App, data: &Path, theme: Theme) -> tauri::Result<()> {
             }
         })
         .build()?;
+    if let Err(e) = keep_on_screen(&window) {
+        log::line(&format!("the place of the window is not known: {e}"));
+    }
     paint(&window);
     let painted = window.clone();
     window.on_window_event(move |event| {
@@ -72,6 +81,24 @@ pub fn open(app: &App, data: &Path, theme: Theme) -> tauri::Result<()> {
         }
     });
     Ok(())
+}
+
+/// The remembered place can be on a screen that is gone, or be larger than the one that is left.
+fn keep_on_screen(window: &WebviewWindow) -> tauri::Result<()> {
+    if window.is_maximized()? {
+        return Ok(());
+    }
+    let (at, outer, inner) = (window.outer_position()?, window.outer_size()?, window.inner_size()?);
+    let area = |at: PhysicalPosition<i32>, size: PhysicalSize<u32>| Area {
+        x: at.x.into(), y: at.y.into(), width: size.width.into(), height: size.height.into(),
+    };
+    let screens: Vec<Area> = window.primary_monitor()?.into_iter().chain(window.available_monitors()?)
+        .map(|m| area(m.work_area().position, m.work_area().size)).collect();
+    let Some(new) = fitted(area(at, outer), &screens) else { return Ok(()) };
+    window.set_position(PhysicalPosition::new(new.x as i32, new.y as i32))?;
+    // The size is set without the frame.
+    let frame = (outer.width.saturating_sub(inner.width), outer.height.saturating_sub(inner.height));
+    window.set_size(PhysicalSize::new((new.width as u32).saturating_sub(frame.0), (new.height as u32).saturating_sub(frame.1)))
 }
 
 fn is_ours(url: &Url) -> bool {

@@ -4,12 +4,16 @@
 pub mod core;
 pub mod log;
 pub mod models;
+pub mod place;
 pub mod settings;
 pub mod update;
 
 /// An error as a sentence for the user.
 pub fn sentence(error: &anyhow::Error) -> String {
-    let text = localforge::show::safe(&format!("{error:#}"));
+    as_sentence(&localforge::show::safe(&format!("{error:#}")))
+}
+
+fn as_sentence(text: &str) -> String {
     let mut chars = text.trim_end().chars();
     let mut out: String = chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect();
     if !out.ends_with(['.', '!', '?']) {
