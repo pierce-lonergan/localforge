@@ -4,7 +4,14 @@ A coding agent that runs on your own machine, with a memory that stays there too
 
 Local models are slow at reading long prompts, and they get worse as prompts grow. LocalForge keeps the prompt stable so the server can reuse its cache, folds old tool output in batches, and saves useful notes between sessions in one SQLite file.
 
-> **Early version (0.1).** The agent works from the command line. The desktop app is being built and has no installer yet. Shell commands are not sandboxed.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/app-dark.png">
+  <img alt="A chat in the LocalForge app: a request as the headline, the files read and edited below it, and the answer" src="docs/images/app-light.png">
+</picture>
+
+**[Download for Windows](https://github.com/pierce-lonergan/localforge/releases/latest)** (about 5 MB). It installs without administrator rights and updates itself. The installer has no paid certificate, so Windows warns that it does not know the publisher: choose "More info", then "Run anyway".
+
+> **Early version (0.1).** Shell commands are not sandboxed. LocalForge asks before each one, so read them.
 
 ## What it does
 
@@ -30,7 +37,16 @@ In a session this short, LocalForge processed a little more than never cleaning 
 
 **Coding tasks.** A 7B model is too weak for this. An earlier build with Qwen2.5-7B solved 4 of 16 runs on three small Python tasks. Larger models, including the default one, have not been measured yet.
 
-## Get started
+## Get started with the app
+
+You need two things besides the app:
+
+1. **A program that runs models.** Install [Ollama](https://ollama.com/download). LocalForge only uses the `llama-server` that comes with it.
+2. **A model** as a `.gguf` file. The app lists what Ollama, LM Studio or Hugging Face tools have already downloaded, and what is in your downloads folder.
+
+Then start LocalForge, choose a project folder and a model, and say what needs doing. Your code and your chats stay on your computer. The app itself only goes online to look for updates, and you can turn that off in the settings.
+
+## Get started from the command line
 
 You need [Rust](https://rustup.rs) 1.91 or newer, a C compiler, and `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp). On Windows, the copy that ships with Ollama is found automatically.
 
