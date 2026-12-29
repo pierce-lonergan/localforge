@@ -157,17 +157,18 @@ fn is_count(name: &str) -> bool {
     name.contains("TOKENS") || name.contains("TOKEN") && name.contains("_PER_")
 }
 
-/// Code such as `token: OAuth2Token) -> bool`, or the folder in `PWD=/srv/app1`. A password
+/// Code such as `token: &OAuth2Token) -> bool`, or the folder in `PWD=/srv/app1`. A password
 /// can look like a type name too, but then it usually ends in its digits.
 fn is_type_or_folder(name: &str, value: &str, rest: &str) -> bool {
-    let end = value.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(value.len());
-    let (word, after) = value.split_at(end);
+    let bare = value.trim_start_matches(['&', '*']);
+    let end = bare.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(bare.len());
+    let (word, after) = bare.split_at(end);
     let after = if after.is_empty() { rest.trim_start_matches(' ') } else { after };
     let is_type = name.trim_end().ends_with(':')
         && word.starts_with(|c: char| c.is_ascii_uppercase())
         && word.ends_with(|c: char| c.is_ascii_alphabetic())
         && has_words(word)
-        && after.starts_with([')', ',', '>', '=']);
+        && after.starts_with([')', ',', '>', '=', '|', ';', '}']);
     is_type || name.ends_with("PWD=") && value.starts_with('/')
 }
 
@@ -363,6 +364,10 @@ mod tests {
             "function refresh(token: OAuth2Token): Promise<void>",
             "def check(secret: Ed25519PrivateKey, n: int = 1):",
             "def check(secret: Sha256Digest = None):",
+            "pub fn sign(msg: &[u8], secret_key: &Ed25519PrivateKey) -> Vec<u8>",
+            "def refresh(token: OAuth2Token | None = None) -> str",
+            "type Pair = { secretKey: Uint8Array; publicKey: Uint8Array }",
+            "type Key = { secretKey: Uint8Array }",
             "set PWD=/srv/app1/current first",
             "TOKEN_LIMIT=128000 works",
             "TOKENS_PER_MINUTE=100000",
@@ -375,6 +380,7 @@ mod tests {
             "{token: XK9mP2vL5nQ8wR, n: 1}",
             "def login(token=\"Winter2024\")",
             "Pwd=Winter2024;",
+            "{ password: Winter2024 }",
             "OTP_TOKEN=12345678",
         ] {
             assert_eq!(scrub(text).1, 1, "{text}");
