@@ -48,9 +48,9 @@ Recall works in four steps:
 3. Skip notes that the context already covers. A note is covered only when a visible note has the same words in the same order and is at least as trusted. Quotes, commas, a final period, the capital at the start of a sentence, and "a" instead of "the" do not count.
 4. Take the best match, then fill what is left of a small token budget, balancing relevance against variety.
 
-You can forget a note, in the app or with `localforge memory forget`. It is then no longer listed or searched, and new chats do not get it. In the app, "Undo" brings it back as it was, until the list is loaded again. The agent cannot save the same text again as the same kind of note, but you can. It can still save it in other words.
+You can forget a note, in the app or with `localforge memory forget`. It is then no longer listed or searched, and new chats do not get it. In the app, "Undo" brings it back as it was, until you search, add a note or leave the page. The agent cannot save the same text again, but you can. It can still save it in other words.
 
-Forgetting does not erase anything. The text stays in the database on your computer, marked as retired, and chats that used the note still contain it.
+Forgetting does not erase anything. The text stays in the database on your computer, marked as retired, and chats that wrote or used the note still contain it.
 
 Replaced notes keep an end date and a link to their replacement. So far only the library can replace a note. There is no command or tool for it, so to correct a note you forget it and add a new one.
 

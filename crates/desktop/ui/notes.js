@@ -1,7 +1,7 @@
 // What the agent remembers about a folder.
 
 import { call } from "./backend.js";
-import { h, $, fill, icon, row, button, link, swap, speak, tell } from "./dom.js";
+import { h, $, fill, icon, row, button, link, inSight, reveal, swap, speak, tell } from "./dom.js";
 import { base, count, plain } from "./words.js";
 import { inline } from "./markdown.js";
 import { app } from "./state.js";
@@ -78,6 +78,8 @@ export function notesView() {
     el.classList.add("note", "forgotten");
     return el;
   };
+  /** Is the list here to stay? What is written into it is lost when it is read again. */
+  const lasts = () => drawn === round && !adding && find.value.trim() === asked;
   /** Forget a note or take that back, and show in its place what it is now. */
   async function change(el, command, n) {
     const back = command === "restore_note";
@@ -87,15 +89,18 @@ export function notesView() {
       const now = await done;
       speak(back ? "The note is back." : "Forgotten. New chats will not use it.");
       if (!list.isConnected) return;
-      if (!el.isConnected || drawn !== round) return load();
+      if (!el.isConnected || !lasts()) return load();
       shown = shown.filter((x) => x !== n);
       if (back) shown.push(now);
       swap(el, back ? noted(now) : forgotten(n));
       tellCount();
     } catch (e) {
-      if (!el.isConnected) return tell(e.message);
+      const failed = back ? "Still forgotten." : "Not forgotten.";
+      if (!inSight(el) || !lasts()) return tell(`${failed} ${e.message}`);
       $(".trouble", el)?.remove();
-      el.lastChild.append(h("p.trouble", { role: "alert" }, h("b", null, back ? "Still forgotten." : "Not forgotten."), ` ${e.message}`));
+      const trouble = h("p.trouble", { role: "alert" }, h("b", null, failed), ` ${e.message}`);
+      el.lastChild.append(trouble);
+      reveal(trouble);
     }
   }
   function tellCount() {
@@ -104,6 +109,12 @@ export function notesView() {
   }
 
   const find = h("input.text", { type: "search", placeholder: "Search the notes", "aria-label": "Search the notes", oninput: () => { clearTimeout(wait); wait = setTimeout(load, 180); } });
+  /** Fill the list. If the button with the focus is gone, the search field gets it. */
+  function draw(...kids) {
+    const inside = list.contains(document.activeElement);
+    fill(list, kids);
+    if (inside && !list.contains(document.activeElement)) find.focus();
+  }
   async function load() {
     const mine = ++round, query = find.value.trim();
     try {
@@ -111,12 +122,12 @@ export function notesView() {
       const notes = await call("list_notes", { project, query: query || null });
       if (mine !== round) return;
       [drawn, shown, asked] = [mine, notes, query];
-      fill(list, notes.length || query ? notes.map(noted)
+      draw(notes.length || query ? notes.map(noted)
         : Object.values(KINDS).map(([name, what]) => { const el = row(name, h("div.body", null, what)); el.classList.add("note", "sort"); return el; }));
       tally.hidden = !notes.length && !query;
       if (notes.length) tellCount();
       else state.textContent = query ? "Nothing matches. Try another word." : "";
-    } catch (e) { if (mine === round) { drawn = mine; fill(list); tally.hidden = false; state.textContent = e.message; } }
+    } catch (e) { if (mine === round) { drawn = mine; tally.hidden = false; draw(); state.textContent = e.message; } }
   }
 
   const tally = row("", h("div.tally", null, state, h("div.find", null, icon("search"), find)));

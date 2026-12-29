@@ -166,6 +166,10 @@ fn a_stale_note_is_used_again_once_the_user_saves_it() {
     // It is still tied to the file that is left.
     std::fs::write(d.path().join("auth.rs"), "v3").unwrap();
     assert!(recall().contains("0 selected, 1 stale"), "{}", recall());
+    // It is shown with its id, so that it can be forgotten.
+    assert!(recall().contains("out of date, not used") && recall().contains(note), "{}", recall());
+    assert!(localforge(home.path(), &["memory", "--workspace", ws, "forget", &recall()[..8]]).status.success());
+    assert!(recall().starts_with("0 selected, 0 stale"), "{}", recall());
 }
 
 #[test]
@@ -185,12 +189,15 @@ fn a_forgotten_note_stays_away_and_the_run_goes_on() {
     assert!(text(&o.stdout).starts_with(&format!("forgot {id}")) && text(&o.stdout).contains(note), "{o:?}");
     assert!(recall().starts_with("0 selected"), "{}", recall());
 
-    // The agent hears why its note is refused and can still finish.
-    let (url, seen) = server(vec![save, says("all done")]);
+    // The agent hears why its note is refused, also as another kind of note, and can still finish.
+    let trap = call("memory_save", json!({"kind": "trap", "content": note}));
+    let (url, seen) = server(vec![save, trap, says("all done")]);
     let o = localforge(home.path(), &["run", "x", "--url", &url, "--workspace", ws]);
     assert!(o.status.success() && text(&o.stdout).contains("all done"), "{o:?}");
-    let answer = seen.lock().unwrap()[1]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
-    assert!(answer.contains("ERROR") && answer.contains("the user removed this note"), "{answer}");
+    for asked in &seen.lock().unwrap()[1..] {
+        let answer = asked["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+        assert!(answer.contains("ERROR") && answer.contains("the user removed this note"), "{answer}");
+    }
     assert!(recall().starts_with("0 selected"), "{}", recall());
     // The user can still change their mind.
     assert!(memory(&["add", note]).status.success());

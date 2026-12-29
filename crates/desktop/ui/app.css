@@ -553,7 +553,7 @@ input[type="checkbox"]:checked::after { content: ""; width: 8px; height: 4px; bo
 .note:not(.forgotten) .link { font-weight: 400; }
 .note.forgotten .meta { margin-top: 0; }
 .note.forgotten .link { color: var(--ink); }
-.note .trouble { margin-top: 6px; font-size: 13.5px; overflow-wrap: anywhere; }
+.note .trouble { margin-top: 6px; font-size: 13.5px; overflow-wrap: anywhere; scroll-margin-bottom: 24px; }
 .note.stale .body { color: var(--soft); }
 .note :is(.meta, .trouble) b { color: var(--head); font-weight: 600; }
 .note.sort .body { color: var(--soft); font-size: 15px; }
@@ -592,7 +592,7 @@ input[type="checkbox"]:checked::after { content: ""; width: 8px; height: 4px; bo
   .prose table { font-size: 16px; }
   .size-l, .blank textarea.size-l { font-size: 36px; }
   .size-m, .blank textarea.size-m { font-size: 23px; }
-  .hang, .step .result, .legend, .models .from, .models .advice, .note .meta, .end, .notice, .prose th, .loading .scale { font-size: 14.5px; }
+  .hang, .step .result, .legend, .models .from, .models .advice, .note :is(.meta, .trouble), .end, .notice, .prose th, .loading .scale { font-size: 14.5px; }
   .step .target.code-like { font-size: 14.5px; }
   .step.is-running .target.code-like { font-size: 16.5px; }
   .lines { font-size: 14px; }

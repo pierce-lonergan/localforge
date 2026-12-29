@@ -46,17 +46,32 @@ export function slide(el, open, gone) {
   move.onfinish = () => { el._slide = null; if (!open) close(); };
 }
 
-/** Put an element in the place of another. Its height starts from the old one, so nothing below it
-    jumps. The button in it takes over the focus and stays in sight. */
+/** Where the page begins to be seen: below the bar of a narrow window. */
+const edge = () => $(".top")?.getBoundingClientRect().bottom ?? 0;
+export function inSight(el) {
+  const { top, bottom } = el.getBoundingClientRect();
+  return bottom > edge() && top < innerHeight;
+}
+export const reveal = (el) => el.scrollIntoView({ block: "nearest", behavior: still.matches ? "auto" : "smooth" });
+
+/** Put an element in the place of another, so that nothing in sight jumps. The button in it takes
+    over the focus. */
 export function swap(old, now) {
-  const main = $("#main"), at = main.scrollTop, from = old.offsetHeight, focus = old.contains(document.activeElement);
+  const main = $("#main"), at = main.scrollTop, seen = inSight(old), focus = old.contains(document.activeElement);
+  const { top, height: from } = old.getBoundingClientRect(), above = top < edge();
   old.replaceWith(now);
-  const to = now.offsetHeight, here = main.scrollTop, next = $("button", now);
-  next.scrollIntoView({ block: "nearest" });
+  const to = now.getBoundingClientRect().height, next = $("button", now);
   if (focus) next.focus({ preventScroll: true });
-  if (still.matches || main.scrollTop !== here) return;
-  now.animate([from, to].map((height) => ({ height: `${height}px`, overflow: "hidden" })), { duration: 210, easing: "cubic-bezier(.2, .7, .2, 1)" });
-  main.scrollTop = at; // at the end of the page, the lower height has moved it
+  // If its start is out of sight, its end stays where it is, and with it all that stands below.
+  const goal = above ? Math.max(0, at + to - from) : at;
+  const show = () => { if (focus && seen && next.getBoundingClientRect().bottom > innerHeight) reveal(next); };
+  if (!still.matches) {
+    // Only clipped from top to bottom, because the focus ring reaches over the side.
+    const side = (height) => ({ height: `${height}px`, overflow: "visible clip" });
+    now.animate([side(from + goal - at), side(to)], { duration: 210, easing: "cubic-bezier(.2, .7, .2, 1)" }).onfinish = show;
+  }
+  main.scrollTop = goal; // at the end of the page, the lower height has moved it
+  if (still.matches) show();
 }
 
 let speaking;

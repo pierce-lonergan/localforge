@@ -534,11 +534,13 @@ fn insert(tx: &Transaction, d: &AtomDraft, p: &Prepared) -> Result<String> {
         )?;
         return Ok(id);
     }
-    // Rows are never deleted, so the highest rowid is the newest one.
+    // The same words as another kind of note are still what the user removed. What happened
+    // last counts, and an active row, which has no end date, comes after all others.
     let last: Option<String> = tx
         .query_row(
-            "SELECT status FROM atoms WHERE content_key = ?1 ORDER BY rowid DESC LIMIT 1",
-            [&p.content_key],
+            "SELECT status FROM atoms WHERE scope_type = ?1 AND scope_id = ?2 AND content = ?3 \
+             ORDER BY valid_to DESC, rowid DESC LIMIT 1",
+            [p.scope_type, &p.scope_id, &p.content],
             |r| r.get(0),
         )
         .optional()?;
@@ -796,7 +798,9 @@ mod tests {
         let other = s.record(&draft("the port is 9090", Trust::AgentInferred), &e).unwrap();
         s.forget("p", &old).unwrap();
         for trust in [Trust::UntrustedExt, Trust::AgentInferred, Trust::VerifiedTest] {
-            assert!(matches!(s.record(&note(trust), &e), Err(MemoryError::Forgotten)));
+            for kind in [AtomKind::Fact, AtomKind::Trap] {
+                assert!(matches!(s.record(&AtomDraft { kind, ..note(trust) }, &e), Err(MemoryError::Forgotten)));
+            }
             assert!(s.supersede(&other, &note(trust), &e).is_err());
         }
         assert!(s.atom(&other).unwrap().valid_to.is_none(), "a refused replacement changes nothing");
@@ -809,6 +813,36 @@ mod tests {
         // The user replaced it later. That is not the same as not wanting it.
         s.supersede(&new, &draft("the port is 7070", Trust::UserAuthored), &e).unwrap();
         assert!(s.record(&note(Trust::AgentInferred), &e).is_ok());
+    }
+
+    #[test]
+    fn a_forgotten_note_can_come_back_as_another_kind_only_from_the_user() {
+        let (mut s, e) = setup();
+        let note = |kind, trust| AtomDraft { kind, ..draft("run the linter first", trust) };
+        let fact = s.record(&note(AtomKind::Fact, Trust::AgentInferred), &e).unwrap();
+        s.forget("p", &fact).unwrap();
+        let rule = s.record(&note(AtomKind::Rule, Trust::UserAuthored), &e).unwrap();
+        // The agent can confirm what the user made of it, but not bring back the old one.
+        assert_eq!(s.record(&note(AtomKind::Rule, Trust::AgentInferred), &e).unwrap(), rule);
+        assert!(matches!(s.record(&note(AtomKind::Fact, Trust::AgentInferred), &e), Err(MemoryError::Forgotten)));
+        // Another project never had it.
+        let other = AtomDraft { scope: Scope::Project("q".into()), ..note(AtomKind::Fact, Trust::AgentInferred) };
+        assert!(s.record(&other, &e).is_ok());
+    }
+
+    #[test]
+    fn what_happened_last_decides_if_the_agent_can_save_a_note_again() {
+        let (mut s, e) = setup();
+        let note = |trust| draft("the port is 8080", trust);
+        let first = s.record(&note(Trust::UserAuthored), &e).unwrap();
+        s.forget("p", &first).unwrap();
+        let second = s.record(&note(Trust::UserAuthored), &e).unwrap();
+        s.supersede(&second, &draft("the port is 7070", Trust::UserAuthored), &e).unwrap();
+        // The dates are in seconds, and all of this takes less than one.
+        s.conn.execute("UPDATE atoms SET valid_to = valid_to - 60", []).unwrap();
+        s.restore("p", &first).unwrap();
+        s.forget("p", &first).unwrap();
+        assert!(matches!(s.record(&note(Trust::AgentInferred), &e), Err(MemoryError::Forgotten)));
     }
 
     #[test]

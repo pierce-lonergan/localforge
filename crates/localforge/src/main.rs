@@ -302,8 +302,9 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
         MemoryCmd::Recall { query } => {
             let scopes = store.scopes_for(&project)?;
             let r = store.recall(&query, &scopes, &[], &root, &embedder, &RecallOptions::default())?;
-            for a in &r.selected {
-                println!("{}  {:?}, {:?}, {} tokens\n  {}", &a.id[..8], a.kind, a.trust, a.tokens, safe(&a.content).replace('\n', "\n  | "));
+            let used = r.selected.iter().map(|a| (a, format!("{} tokens", a.tokens)));
+            for (a, state) in used.chain(r.stale.iter().map(|a| (a, "out of date, not used".to_owned()))) {
+                println!("{}  {:?}, {:?}, {state}\n  {}", &a.id[..8], a.kind, a.trust, safe(&a.content).replace('\n', "\n  | "));
             }
             println!("{} selected, {} stale, {} redundant", r.selected.len(), r.stale.len(), r.redundant);
         }
