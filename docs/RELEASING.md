@@ -27,7 +27,8 @@ If a release is broken, publish a higher version. Copies that already have the b
 
 ## Try it without publishing
 
-- Build the installer: in `crates/desktop`, `npx @tauri-apps/cli@2.12.6 build`. It ends up in `target/release/bundle/nsis`.
+- Let GitHub build the installer: `gh workflow run release.yml`, then `gh run download -n installer`. Nothing is signed or published.
+- Or build it yourself: in `crates/desktop`, `npx @tauri-apps/cli@2.12.6 build`. It ends up in `target/release/bundle/nsis`.
 - Make the icons again after a change to `icon.svg`: `sh scripts/icons.sh`
 
 The signature is only for updates. Windows does not know the publisher, so it warns when somebody starts a downloaded installer. A code signing certificate would change that.
