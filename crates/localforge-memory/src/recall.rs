@@ -140,7 +140,7 @@ impl Store {
         })
     }
 
-    /// All notes in these scopes that have not been replaced, newest first.
+    /// All notes in these scopes that were not replaced or forgotten, newest first.
     pub fn notes(&self, scopes: &[Scope]) -> Result<Vec<Atom>> {
         let mut all: Vec<Atom> = self.active_atoms(scopes)?.into_values().collect();
         all.sort_by(|a, b| b.valid_from.cmp(&a.valid_from).then(a.id.cmp(&b.id)));
@@ -209,7 +209,7 @@ fn fts_query(text: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" OR "))
 }
 
-fn scope_filter(scopes: &[Scope], first: usize) -> (String, Vec<String>) {
+pub(crate) fn scope_filter(scopes: &[Scope], first: usize) -> (String, Vec<String>) {
     let mut args = Vec::with_capacity(scopes.len() * 2);
     let rows: Vec<String> = scopes
         .iter()

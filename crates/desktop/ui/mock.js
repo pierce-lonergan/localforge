@@ -63,6 +63,16 @@ let notes = [
   { id: "n5", kind: "rule", trust: "you", content: "Error messages are full sentences that say what to do next.", files: [], stale: false },
   { id: "n6", kind: "fact", trust: "external", content: "The timetable service allows 60 requests a minute for each key.", files: [], stale: false },
 ];
+const forgotten = new Set();
+// In this scene every change to a note fails once.
+const failsOnce = new Set(scene === "notes-fail" ? ["forget_note", "restore_note"] : []);
+async function changeNote(command, a) {
+  await wait(80);
+  if (failsOnce.delete(command)) throw "The notes of this project could not be opened.";
+  const note = a.project === HARBOR && notes.find((n) => n.id === a.id);
+  if (!note) throw "Not found: this note is not one of this project.";
+  return note;
+}
 
 const CONFIG = `use std::collections::BTreeMap;
 
@@ -429,7 +439,7 @@ const commands = {
   list_notes: async (a) => {
     await wait(80);
     const words = (a.query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
-    return a.project === HARBOR ? notes.filter((n) => words.every((w) => n.content.toLowerCase().includes(w))) : [];
+    return a.project === HARBOR ? notes.filter((n) => !forgotten.has(n.id) && words.every((w) => n.content.toLowerCase().includes(w))) : [];
   },
   add_note: async (a) => {
     await wait(120);
@@ -439,6 +449,8 @@ const commands = {
     notes = [{ id, kind: a.kind, trust: "you", content, files: [], stale: false }, ...notes];
     return { id, redacted };
   },
+  forget_note: async (a) => { forgotten.add((await changeNote("forget_note", a)).id); },
+  restore_note: async (a) => { const note = await changeNote("restore_note", a); forgotten.delete(note.id); return note; },
   check_update: async () => { await wait(500); if (scene === "update" || scene === "update-settings") update = ready; return update; },
   install_update: async () => { await wait(300); throw "This is a preview in the browser, so there is nothing to restart."; },
 };
@@ -488,6 +500,7 @@ const scenes = {
   many: () => click("#chats .side-row", "Move the tests"),
   wide: () => click("#chats .side-row", "Write a README"),
   notes: () => click(".side-foot .side-row", "Notes"),
+  "notes-fail": () => scenes.notes(),
   "notes-search": async () => { await scenes.notes(); await type("input[type=search]", "test"); },
   settings: () => click(".side-foot .side-row", "Settings"),
   "settings-model": async () => { await scenes.settings(); (await find("#set-fit .layers")).scrollIntoView({ block: "center" }); },

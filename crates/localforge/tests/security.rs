@@ -169,6 +169,35 @@ fn a_stale_note_is_used_again_once_the_user_saves_it() {
 }
 
 #[test]
+fn a_forgotten_note_stays_away_and_the_run_goes_on() {
+    let (d, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (note, ws) = ("zebra deploys need the blue key", d.path().to_str().unwrap());
+    let memory = |args: &[&str]| localforge(home.path(), &[&["memory", "--workspace", ws][..], args].concat());
+    let recall = || text(&memory(&["recall", "zebra deploys"]).stdout);
+    let save = call("memory_save", json!({"kind": "fact", "content": note}));
+    let (url, _) = server(vec![save.clone(), says("ok")]);
+    assert!(localforge(home.path(), &["run", "x", "--url", &url, "--workspace", ws]).status.success());
+    let id = recall()[..8].to_owned();
+    for wrong in ["", &id[..4], "00000000"] {
+        assert!(!memory(&["forget", wrong]).status.success() && recall().contains("1 selected"), "{wrong}");
+    }
+    let o = memory(&["forget", &id]);
+    assert!(text(&o.stdout).starts_with(&format!("forgot {id}")) && text(&o.stdout).contains(note), "{o:?}");
+    assert!(recall().starts_with("0 selected"), "{}", recall());
+
+    // The agent hears why its note is refused and can still finish.
+    let (url, seen) = server(vec![save, says("all done")]);
+    let o = localforge(home.path(), &["run", "x", "--url", &url, "--workspace", ws]);
+    assert!(o.status.success() && text(&o.stdout).contains("all done"), "{o:?}");
+    let answer = seen.lock().unwrap()[1]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(answer.contains("ERROR") && answer.contains("the user removed this note"), "{answer}");
+    assert!(recall().starts_with("0 selected"), "{}", recall());
+    // The user can still change their mind.
+    assert!(memory(&["add", note]).status.success());
+    assert!(recall().contains("UserAuthored") && recall().contains("1 selected"), "{}", recall());
+}
+
+#[test]
 fn nothing_the_model_sends_reaches_the_terminal_raw() {
     let (d, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let esc = "\u{1b}[8m\u{1b}]52;c;ZXZpbA==\u{7}\rfake";

@@ -46,6 +46,19 @@ export function slide(el, open, gone) {
   move.onfinish = () => { el._slide = null; if (!open) close(); };
 }
 
+/** Put an element in the place of another. Its height starts from the old one, so nothing below it
+    jumps. The button in it takes over the focus and stays in sight. */
+export function swap(old, now) {
+  const main = $("#main"), at = main.scrollTop, from = old.offsetHeight, focus = old.contains(document.activeElement);
+  old.replaceWith(now);
+  const to = now.offsetHeight, here = main.scrollTop, next = $("button", now);
+  next.scrollIntoView({ block: "nearest" });
+  if (focus) next.focus({ preventScroll: true });
+  if (still.matches || main.scrollTop !== here) return;
+  now.animate([from, to].map((height) => ({ height: `${height}px`, overflow: "hidden" })), { duration: 210, easing: "cubic-bezier(.2, .7, .2, 1)" });
+  main.scrollTop = at; // at the end of the page, the lower height has moved it
+}
+
 let speaking;
 export function speak(text) {
   clearTimeout(speaking);

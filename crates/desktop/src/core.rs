@@ -224,6 +224,16 @@ impl Core {
         notes::add(&mut store(&root)?, &project_name(&root), &root, kind, text, &embedder())
     }
 
+    pub fn forget_note(&self, project: &Path, id: &str) -> Result<()> {
+        let root = settings::project_dir(project)?;
+        notes::forget(&mut store(&root)?, &project_name(&root), id)
+    }
+
+    pub fn restore_note(&self, project: &Path, id: &str) -> Result<Note> {
+        let root = settings::project_dir(project)?;
+        notes::restore(&mut store(&root)?, &project_name(&root), &root, id)
+    }
+
     // ---- Runs ----
 
     /// Start a run in the background and return its chat. Events tell the rest.

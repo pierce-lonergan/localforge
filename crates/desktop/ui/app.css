@@ -541,11 +541,21 @@ input[type="checkbox"]:checked::after { content: ""; width: 8px; height: 4px; bo
 .find .text { color: var(--ink); border-color: var(--line); }
 .find .text:hover { border-color: var(--edge); }
 .find .text:focus { border-color: var(--rule); box-shadow: none; }
-.note { padding: 15px 0 17px; border-top: 1px solid var(--line); }
+/* The browser keeps what is in sight in place when something above it shrinks. Here swap() decides that. */
+.note { padding: 15px 0 17px; border-top: 1px solid var(--line); overflow-anchor: none; }
 .note .body { font-size: 16px; line-height: 1.58; max-width: 38em; overflow-wrap: anywhere; text-wrap: pretty; }
-.note .meta { margin-top: 4px; color: var(--soft); font-size: 13.5px; overflow-wrap: anywhere; }
+.note .meta { display: flex; justify-content: space-between; align-items: baseline; gap: 28px; margin-top: 4px; color: var(--soft); font-size: 13.5px; }
+.note .meta p { min-width: 0; overflow-wrap: anywhere; }
+.note .link { flex: none; padding: 2px 0; margin: -2px 0; scroll-margin: 64px 0 24px; }
+.note .link:focus-visible { outline-offset: 2px; }
+/* The same word below every note, so it steps back until it is wanted. */
+.note:not(.forgotten) .link:not(:hover) { text-decoration-color: var(--line); }
+.note:not(.forgotten) .link { font-weight: 400; }
+.note.forgotten .meta { margin-top: 0; }
+.note.forgotten .link { color: var(--ink); }
+.note .trouble { margin-top: 6px; font-size: 13.5px; overflow-wrap: anywhere; }
 .note.stale .body { color: var(--soft); }
-.note .meta b { color: var(--head); font-weight: 600; }
+.note :is(.meta, .trouble) b { color: var(--head); font-weight: 600; }
 .note.sort .body { color: var(--soft); font-size: 15px; }
 .new-note { padding-bottom: 44px; }
 .new-note .state { flex: 1; min-width: 0; }

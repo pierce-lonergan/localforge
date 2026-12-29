@@ -2,9 +2,10 @@
 
 use crate::embed::{EmbedKind, Embedder};
 use crate::geometry::Probes;
+use crate::recall::scope_filter;
 use crate::scrub::scrub;
 use crate::{MemoryError, Result, estimate_tokens};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -339,7 +340,8 @@ impl Store {
     // ---- Tier 2: atoms ----
 
     /// Save an atom. Repeating an active one raises its proof count instead, but only if
-    /// the new evidence is at least as trusted as the old.
+    /// the new evidence is at least as trusted as the old. One that the user forgot is only
+    /// saved again for the user.
     pub fn record(&mut self, draft: &AtomDraft, embedder: &dyn Embedder) -> Result<String> {
         let ready = self.prepare(draft, embedder)?;
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -379,6 +381,35 @@ impl Store {
         tx.execute("DELETE FROM atoms_fts WHERE atom_id = ?1", [old_id])?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Stop using an atom that this project can see. The row stays, so that `restore` can
+    /// bring it back and `record` knows what the user does not want.
+    pub fn forget(&mut self, project: &str, id: &str) -> Result<()> {
+        let scopes = self.scopes_for(project)?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if visible(&tx, id, &scopes)?.0 == "active" {
+            tx.execute("UPDATE atoms SET status = 'retired', valid_to = ?2 WHERE id = ?1", params![id, now()])?;
+            tx.execute("DELETE FROM atoms_fts WHERE atom_id = ?1", [id])?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Bring a forgotten atom back as it was. If an equal one was saved since, that one stays.
+    /// Returns the id of the one in use.
+    pub fn restore(&mut self, project: &str, id: &str) -> Result<String> {
+        let scopes = self.scopes_for(project)?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (_, key) = visible(&tx, id, &scopes)?;
+        let sql = "SELECT id FROM atoms WHERE content_key = ?1 AND status = 'active'";
+        if let Some(active) = tx.query_row(sql, [key], |r| r.get(0)).optional()? {
+            return Ok(active);
+        }
+        tx.execute("UPDATE atoms SET status = 'active', valid_to = NULL WHERE id = ?1", [id])?;
+        tx.execute("INSERT INTO atoms_fts SELECT id, content FROM atoms WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(id.to_owned())
     }
 
     pub fn atom(&self, id: &str) -> Result<Atom> {
@@ -466,6 +497,16 @@ struct Prepared {
     projection: Vec<f32>,
 }
 
+/// Status and content key of an atom in these scopes that is active or was forgotten.
+fn visible(tx: &Transaction, id: &str, scopes: &[Scope]) -> Result<(String, String)> {
+    let (filter, mut args) = scope_filter(scopes, 2);
+    args.insert(0, id.to_owned());
+    let sql = format!("SELECT status, content_key FROM atoms WHERE id = ?1 AND status != 'superseded' AND {filter}");
+    tx.query_row(&sql, params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or_else(|| MemoryError::NotFound("this note is not one of this project".into()))
+}
+
 fn insert(tx: &Transaction, d: &AtomDraft, p: &Prepared) -> Result<String> {
     let existing: Option<(String, String, String)> = tx
         .query_row(
@@ -492,6 +533,17 @@ fn insert(tx: &Transaction, d: &AtomDraft, p: &Prepared) -> Result<String> {
             params![id, confirmed, name(&d.trust.max(old))?, serde_json::to_string(&anchors)?],
         )?;
         return Ok(id);
+    }
+    // Rows are never deleted, so the highest rowid is the newest one.
+    let last: Option<String> = tx
+        .query_row(
+            "SELECT status FROM atoms WHERE content_key = ?1 ORDER BY rowid DESC LIMIT 1",
+            [&p.content_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if d.trust < Trust::UserAuthored && last.as_deref() == Some("retired") {
+        return Err(MemoryError::Forgotten);
     }
     // A fact can stop being true and become true again, so number each occurrence.
     let seen: i64 = tx.query_row(
@@ -702,6 +754,88 @@ mod tests {
         assert!(s.atom(&id3).unwrap().valid_to.is_none());
         assert!(s.supersede(&id3, &a, &e).is_err());
         assert!(s.conn.execute("DELETE FROM atoms", []).is_err());
+    }
+
+    #[test]
+    fn a_forgotten_note_is_not_used_and_comes_back_as_it_was() {
+        let (mut s, e) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "one").unwrap();
+        let mut d = draft("zebra deploys need the blue key", Trust::VerifiedTest);
+        d.anchors = vec![Anchor::capture(dir.path(), "a.rs").unwrap()];
+        let id = s.record(&d, &e).unwrap();
+        s.record(&d, &e).unwrap();
+        let other = s.record(&draft("the port is 8080", Trust::AgentInferred), &e).unwrap();
+        let used = |s: &Store| {
+            let scopes = s.scopes_for("p").unwrap();
+            let r = s.recall("zebra deploys", &scopes, &[], dir.path(), &e, &Default::default()).unwrap();
+            let words: i64 = s.conn.query_row("SELECT COUNT(*) FROM atoms_fts WHERE atoms_fts MATCH 'zebra'", [], |r| r.get(0)).unwrap();
+            (r.selected.iter().any(|a| a.id == id), s.notes(&scopes).unwrap().len(), words)
+        };
+        assert_eq!(used(&s), (true, 2, 1));
+        // Forgetting twice is the same as once, and so is taking it back twice.
+        for _ in 0..2 {
+            s.forget("p", &id).unwrap();
+            assert_eq!(used(&s), (false, 1, 0));
+            assert!(s.atom(&id).unwrap().valid_to.is_some());
+        }
+        for _ in 0..2 {
+            assert_eq!(s.restore("p", &id).unwrap(), id);
+            assert_eq!(used(&s), (true, 2, 1));
+        }
+        let a = s.atom(&id).unwrap();
+        assert_eq!((a.trust, a.proof_count, a.valid_to, a.anchors), (Trust::VerifiedTest, 2, None, d.anchors));
+        assert!(s.atom(&other).unwrap().valid_to.is_none());
+    }
+
+    #[test]
+    fn only_the_user_can_save_a_forgotten_note_again() {
+        let (mut s, e) = setup();
+        let note = |trust| draft("the port is 8080", trust);
+        let old = s.record(&note(Trust::UserAuthored), &e).unwrap();
+        let other = s.record(&draft("the port is 9090", Trust::AgentInferred), &e).unwrap();
+        s.forget("p", &old).unwrap();
+        for trust in [Trust::UntrustedExt, Trust::AgentInferred, Trust::VerifiedTest] {
+            assert!(matches!(s.record(&note(trust), &e), Err(MemoryError::Forgotten)));
+            assert!(s.supersede(&other, &note(trust), &e).is_err());
+        }
+        assert!(s.atom(&other).unwrap().valid_to.is_none(), "a refused replacement changes nothing");
+        let new = s.record(&note(Trust::UserAuthored), &e).unwrap();
+        assert_ne!(new, old);
+        // An equal note is in use, so there is nothing to bring back.
+        assert_eq!(s.restore("p", &old).unwrap(), new);
+        assert!(s.atom(&old).unwrap().valid_to.is_some());
+        assert_eq!(s.record(&note(Trust::AgentInferred), &e).unwrap(), new);
+        // The user replaced it later. That is not the same as not wanting it.
+        s.supersede(&new, &draft("the port is 7070", Trust::UserAuthored), &e).unwrap();
+        assert!(s.record(&note(Trust::AgentInferred), &e).is_ok());
+    }
+
+    #[test]
+    fn only_notes_that_the_project_can_see_are_forgotten() {
+        let (mut s, e) = setup();
+        s.link_projects(&["p".into(), "q".into()]).unwrap();
+        let mut add = |scope: Scope| {
+            let d = AtomDraft { scope, ..draft("the port is 8080", Trust::UserAuthored) };
+            s.record(&d, &e).unwrap()
+        };
+        let group = Scope::Group(vec!["q".into(), "p".into()]);
+        let seen = [Scope::Global, group, Scope::Project("p".into())].map(&mut add);
+        let hidden = [Scope::Project("other".into()), Scope::Scratch("p".into())].map(&mut add);
+        for id in hidden.iter().map(String::as_str).chain(["", "nothing", "%"]) {
+            assert!(matches!(s.forget("p", id), Err(MemoryError::NotFound(_))), "{id}");
+            assert!(matches!(s.restore("p", id), Err(MemoryError::NotFound(_))), "{id}");
+        }
+        s.forget("other", &hidden[0]).unwrap();
+        assert!(s.restore("p", &hidden[0]).is_err());
+        for id in &seen {
+            s.forget("p", id).unwrap();
+        }
+        assert!(s.notes(&s.scopes_for("p").unwrap()).unwrap().is_empty());
+        // A note that was replaced is no longer one to forget or to bring back.
+        let old = s.record(&draft("db is postgres", Trust::UserAuthored), &e).unwrap();
+        s.supersede(&old, &draft("db is sqlite", Trust::UserAuthored), &e).unwrap();
+        assert!(s.forget("p", &old).is_err() && s.restore("p", &old).is_err());
     }
 
     #[test]

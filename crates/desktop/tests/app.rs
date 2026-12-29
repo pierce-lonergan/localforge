@@ -30,7 +30,7 @@ fn main() {
             let mut inner = Command::new(std::env::current_exe().unwrap());
             inner.arg(INNER).arg(dir.path()).envs(["LOCALAPPDATA", "XDG_DATA_HOME", "HOME"].map(|k| (k, dir.path())));
             let ok = inner.status().unwrap().success();
-            println!("test result: {}", if ok { "ok. 7 passed; 0 failed" } else { "FAILED" });
+            println!("test result: {}", if ok { "ok. 8 passed; 0 failed" } else { "FAILED" });
             std::process::exit(i32::from(!ok));
         }
     }
@@ -38,13 +38,14 @@ fn main() {
 
 fn all(dir: &Path) {
     type Test = fn(&Path);
-    let tests: [(&str, Test); 7] = [
+    let tests: [(&str, Test); 8] = [
         ("a command runs after a yes and not after a no", a_command_runs_after_a_yes_and_not_after_a_no),
         ("a stop ends a run that waits for an answer", a_stop_ends_a_run_that_waits_for_an_answer),
         ("one model server serves until the settings change", one_model_server_serves_until_the_settings_change),
         ("a new model waits for the end of the run", a_new_model_waits_for_the_end_of_the_run),
         ("a page that is loaded again gets the open question", a_page_that_is_loaded_again_gets_the_open_question),
         ("a failed start leaves the chat usable", a_failed_start_leaves_the_chat_usable),
+        ("a note is forgotten and taken back", a_note_is_forgotten_and_taken_back),
         ("strange values from the interface are refused", strange_values_from_the_interface_are_refused),
     ];
     for (i, (name, test)) in tests.into_iter().enumerate() {
@@ -361,6 +362,29 @@ fn a_failed_start_leaves_the_chat_usable(dir: &Path) {
     assert_eq!(app.send(Some(&chat), "Hello"), chat);
     app.until("done");
     app.core.close();
+}
+
+fn a_note_is_forgotten_and_taken_back(dir: &Path) {
+    let app = App::new(dir, None);
+    let (core, project, other) = (&app.core, &app.project, &dir.join("other"));
+    std::fs::create_dir(other).unwrap();
+    let id = core.add_note(project, AtomKind::Trap, "The port is 5433").unwrap().id;
+    core.add_note(other, AtomKind::Trap, "The port is 5433").unwrap();
+    let texts = |project: &Path| core.notes(project, None).unwrap().into_iter().map(|n| n.content).collect::<Vec<_>>();
+    // Another folder has its own notes, so it cannot reach this one.
+    let sentence = |e: anyhow::Error| localforge_desktop::sentence(&e);
+    assert_eq!(sentence(core.forget_note(other, &id).unwrap_err()), "Not found: this note is not one of this project.");
+    assert!(core.forget_note(&dir.join("gone"), &id).is_err() && core.forget_note(project, "").is_err());
+    core.forget_note(project, &id).unwrap();
+    assert!(texts(project).is_empty() && texts(other) == ["The port is 5433"]);
+    assert!(core.restore_note(other, &id).is_err());
+    let back = core.restore_note(project, &id).unwrap();
+    assert_eq!((back.id, back.trust, back.stale), (id.clone(), "you", false));
+    // The user writes the same note again before taking the first one back.
+    core.forget_note(project, &id).unwrap();
+    let again = core.add_note(project, AtomKind::Trap, "The port is 5433").unwrap().id;
+    assert_eq!(core.restore_note(project, &id).unwrap().id, again);
+    assert_eq!(texts(project), ["The port is 5433"]);
 }
 
 fn strange_values_from_the_interface_are_refused(dir: &Path) {

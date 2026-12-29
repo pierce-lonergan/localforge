@@ -22,7 +22,7 @@ type Answer<T> = Result<T, String>;
 pub fn handler() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
     let commands: fn(Invoke) -> bool = tauri::generate_handler![
         app_info, get_settings, save_settings, pick_folder, pick_model, find_models, plan_model, system_info,
-        list_chats, load_chat, send, stop, answer, list_notes, add_note, check_update, install_update,
+        list_chats, load_chat, send, stop, answer, list_notes, add_note, forget_note, restore_note, check_update, install_update,
     ];
     move |invoke| {
         static FIRST: Once = Once::new();
@@ -152,6 +152,18 @@ async fn list_notes(core: State<'_, Arc<Core>>, project: PathBuf, query: Option<
 async fn add_note(core: State<'_, Arc<Core>>, project: PathBuf, kind: AtomKind, text: String) -> Answer<Added> {
     let core = core.inner().clone();
     work(move || core.add_note(&project, kind, &text)).await
+}
+
+#[tauri::command]
+async fn forget_note(core: State<'_, Arc<Core>>, project: PathBuf, id: String) -> Answer<()> {
+    let core = core.inner().clone();
+    work(move || core.forget_note(&project, &id)).await
+}
+
+#[tauri::command]
+async fn restore_note(core: State<'_, Arc<Core>>, project: PathBuf, id: String) -> Answer<Note> {
+    let core = core.inner().clone();
+    work(move || core.restore_note(&project, &id)).await
 }
 
 #[tauri::command]

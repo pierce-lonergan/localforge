@@ -53,7 +53,7 @@ enum Cmd {
         #[arg(long, default_value_t = 0.2)]
         temperature: f32,
     },
-    /// Add to or search a project's memory
+    /// Add to, search or correct a project's memory
     Memory {
         #[command(subcommand)]
         command: MemoryCmd,
@@ -87,6 +87,11 @@ enum MemoryCmd {
     },
     /// Search notes the way the agent does
     Recall { query: String },
+    /// Stop using a note. Its text stays in the database, and only you can save it again
+    Forget {
+        /// The start of its id, as `memory recall` shows it
+        id: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -301,6 +306,11 @@ fn memory(command: MemoryCmd, workspace: &Path) -> Result<()> {
                 println!("{}  {:?}, {:?}, {} tokens\n  {}", &a.id[..8], a.kind, a.trust, a.tokens, safe(&a.content).replace('\n', "\n  | "));
             }
             println!("{} selected, {} stale, {} redundant", r.selected.len(), r.stale.len(), r.redundant);
+        }
+        MemoryCmd::Forget { id } => {
+            let note = notes::find(&store, &project, &id)?;
+            notes::forget(&mut store, &project, &note.id)?;
+            println!("forgot {}\n  {}", &note.id[..8], safe(&note.content).replace('\n', "\n  | "));
         }
     }
     Ok(())

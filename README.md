@@ -18,7 +18,7 @@ Local models are slow at reading long prompts, and they get worse as prompts gro
 - **Reads, searches and edits code, and runs commands.** File access stays inside the project folder. Each command needs your approval, and so do edits to files that other programs run by themselves.
 - **Reuses the prompt cache.** Text already sent does not change, except in occasional batched clean-ups.
 - **Can undo a clean-up.** Folded output is kept in a ledger, and the model can ask for it back.
-- **Remembers across sessions.** Notes are tied to the files they describe and are skipped once those files change.
+- **Remembers across sessions.** Notes are tied to the files they describe and are skipped once those files change. You can read them, add your own, and make it forget the wrong ones.
 - **Looks up code by name.** An index answers "where is this defined" and "who calls it" without reading whole files.
 - **Plans for your hardware.** It reads the model file and works out how many layers fit on your NVIDIA GPU.
 
@@ -69,7 +69,7 @@ To use a server that is already running, replace `--gguf model.gguf` with `--url
 | `plan` | Shows how a model would be split between GPU and CPU |
 | `run` | Gives the agent a task |
 | `index` | Builds the code index |
-| `memory add`, `memory recall` | Saves and searches notes |
+| `memory add`, `memory recall`, `memory forget` | Saves, searches and forgets notes |
 | `bench-cache` | Measures cache reuse on your machine |
 
 ## Models

@@ -1,7 +1,7 @@
 // What the agent remembers about a folder.
 
 import { call } from "./backend.js";
-import { h, fill, icon, row, button } from "./dom.js";
+import { h, $, fill, icon, row, button, link, swap, speak, tell } from "./dom.js";
 import { base, count, plain } from "./words.js";
 import { inline } from "./markdown.js";
 import { app } from "./state.js";
@@ -27,37 +27,96 @@ function markWords(el, query) {
   }
 }
 
-export function noteNode(n, query = "", short = false) {
+const label = (n) => KINDS[n.kind]?.[0] ?? "Note";
+
+/** A quiet button at the end of a note. The second click of a double click does not count, and
+    neither does a key that is held down, because the next button may be there by then. */
+function act(word, what, n, run) {
+  let busy = false;
+  const name = plain(n.content).replace(/[`*\s]+/g, " ").trim();
+  return link(word, async (e) => {
+    if (busy || e.detail > 1) return;
+    busy = true;
+    await run();
+    busy = false;
+  }, {
+    "aria-label": `${word}${what}: ${name.length > 80 ? `${name.slice(0, 80)}\u2026` : name}`, "data-key": `note ${n.id}`,
+    onkeydown: (e) => { if (e.repeat && e.key === "Enter") e.preventDefault(); },
+  });
+}
+
+export function noteNode(n, query = "", short = false, forget = null) {
   const body = h("div.body", null, inline(String(n.content ?? "")));
   markWords(body, query);
   const files = (n.files ?? []).map(plain).join(", ");
-  const meta = short ? null : h("p.meta", null, n.stale
+  const meta = short ? null : h("div.meta", null, h("p", null, n.stale
     ? [h("b", null, "Out of date, not used."), ` ${files || "A file"} has changed since.`]
-    : [TRUST[n.trust] ?? plain(n.trust), files && [". Tied to ", h("code", null, files)]]);
-  const el = row(KINDS[n.kind]?.[0] ?? "Note", body, meta);
+    : [TRUST[n.trust] ?? plain(n.trust), files && [". Tied to ", h("code", null, files)]]), forget);
+  const el = row(label(n), body, meta);
   el.classList.add("note");
   if (n.stale) el.classList.add("stale");
   return el;
 }
 
+// A list that is read while a note is being forgotten could still have it.
+let changes = Promise.resolve();
+
 export function notesView() {
   const { project } = app.settings;
   const list = h("div", { role: "list" });
   const state = h("p.state", { role: "status" });
-  let round = 0, wait, kind = "fact";
+  let round = 0, drawn = 0, shown = [], asked = "", wait, kind = "fact";
+
+  const item = (el) => { el.setAttribute("role", "listitem"); return el; };
+  const noted = (n) => {
+    const el = item(noteNode(n, asked, false, act("Forget", " the note", n, () => change(el, "forget_note", n))));
+    return el;
+  };
+  const forgotten = (n) => {
+    const el = item(row(label(n), h("div.meta", null, h("p", null, "Forgotten. New chats will not use it."),
+      act("Undo", " and keep the note", n, () => change(el, "restore_note", n)))));
+    el.classList.add("note", "forgotten");
+    return el;
+  };
+  /** Forget a note or take that back, and show in its place what it is now. */
+  async function change(el, command, n) {
+    const back = command === "restore_note";
+    try {
+      const done = call(command, { project, id: n.id });
+      changes = Promise.allSettled([changes, done]);
+      const now = await done;
+      speak(back ? "The note is back." : "Forgotten. New chats will not use it.");
+      if (!list.isConnected) return;
+      if (!el.isConnected || drawn !== round) return load();
+      shown = shown.filter((x) => x !== n);
+      if (back) shown.push(now);
+      swap(el, back ? noted(now) : forgotten(n));
+      tellCount();
+    } catch (e) {
+      if (!el.isConnected) return tell(e.message);
+      $(".trouble", el)?.remove();
+      el.lastChild.append(h("p.trouble", { role: "alert" }, h("b", null, back ? "Still forgotten." : "Not forgotten."), ` ${e.message}`));
+    }
+  }
+  function tellCount() {
+    const stale = shown.filter((n) => n.stale).length;
+    state.textContent = `${shown.length ? count(shown.length, "note") : "No notes"}${asked ? " found" : ""}${stale ? `, ${stale} out of date` : ""}`;
+  }
+
   const find = h("input.text", { type: "search", placeholder: "Search the notes", "aria-label": "Search the notes", oninput: () => { clearTimeout(wait); wait = setTimeout(load, 180); } });
   async function load() {
     const mine = ++round, query = find.value.trim();
     try {
+      await changes;
       const notes = await call("list_notes", { project, query: query || null });
       if (mine !== round) return;
-      const stale = notes.filter((n) => n.stale).length;
-      fill(list, notes.length || query ? notes.map((n) => { const el = noteNode(n, query); el.setAttribute("role", "listitem"); return el; })
+      [drawn, shown, asked] = [mine, notes, query];
+      fill(list, notes.length || query ? notes.map(noted)
         : Object.values(KINDS).map(([name, what]) => { const el = row(name, h("div.body", null, what)); el.classList.add("note", "sort"); return el; }));
       tally.hidden = !notes.length && !query;
-      state.textContent = !notes.length ? (query ? "Nothing matches. Try another word." : "")
-        : `${count(notes.length, "note")}${query ? " found" : ""}${stale ? `, ${stale} out of date` : ""}`;
-    } catch (e) { if (mine === round) { fill(list); tally.hidden = false; state.textContent = e.message; } }
+      if (notes.length) tellCount();
+      else state.textContent = query ? "Nothing matches. Try another word." : "";
+    } catch (e) { if (mine === round) { drawn = mine; fill(list); tally.hidden = false; state.textContent = e.message; } }
   }
 
   const tally = row("", h("div.tally", null, state, h("div.find", null, icon("search"), find)));

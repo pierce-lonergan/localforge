@@ -16,6 +16,8 @@ pub enum MemoryError {
     NotFound(String),
     #[error("blocked by the trust rules: {0}")]
     Trust(String),
+    #[error("the user removed this note, so it is not saved again")]
+    Forgotten,
     #[error(
         "this store was built with embedder '{stored}', but '{requested}' was requested; \
          vectors from different embedders cannot be compared"
